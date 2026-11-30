@@ -19,7 +19,7 @@ One click per track, or a whole page at once, straight into your own folders.
 
 <br>
 
-[![Install the script](https://img.shields.io/badge/Install%20the%20script-ffc800?style=for-the-badge&logo=tampermonkey&logoColor=black&labelColor=ffc800&color=111111)](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)
+[![Install the script](https://img.shields.io/badge/Install%20the%20script-ffc800?style=for-the-badge&logo=tampermonkey&logoColor=black)](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)
 
 [Install guide](docs/INSTALL.md) · [Usage guide](docs/USAGE.md) · [Command line](CLI.md) · [Report a bug](https://github.com/Monarchix/Artlist-Downloader/issues/new/choose)
 
