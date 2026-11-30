@@ -13,19 +13,112 @@ Artlist DL Helper v2
 Run silently (no window):  pythonw artlist_helper.py
 Run with console:           python  artlist_helper.py
 """
-import sys, os, subprocess, threading, time
+import sys, os, subprocess, threading, time, json, hmac, secrets, socket
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 
-PORT = 7842
+import artlist_broker
 
-# The userscript sends this header on /open. A web page cannot put a custom
-# header on a request to another origin without a CORS preflight, and this
-# server never grants one, so no website can open folders through the helper.
-OPEN_HEADER = 'X-Artlist-DL'
+PORT = int(os.environ.get('ARTLIST_DL_PORT') or 7842)   # env override is for tests
+HELPER_VERSION = 3
 
 _tab_count = 0
 _tab_lock  = threading.Lock()
+
+# ---- CLI bridge state ---------------------------------------------------------
+# The token gates everything under /cli/ and /bridge/. It lives in a per-user
+# file the CLI reads directly; the userscript gets it once through /pair, which
+# only answers while the user has run `artlist pair`.
+
+DATA_DIR = os.environ.get('ARTLIST_DL_DATA_DIR') or os.path.join(
+    os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share'),
+    'ArtlistDL')
+TOKEN_FILE = os.path.join(DATA_DIR, 'token')
+ROOTS_FILE = os.path.join(DATA_DIR, 'roots.json')
+
+MAX_JSON_BODY = 16 * 1024 * 1024
+MAX_SAVE_BYTES = 4 * 1024 ** 3
+LONG_POLL_MAX_S = 25.0
+CLI_WAIT_MAX_S = 120.0
+PAIR_WINDOW_S = 120
+
+BROKER = artlist_broker.Broker()
+_roots = {}
+_roots_lock = threading.Lock()
+
+
+def _load_or_create_token():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    try:
+        with open(TOKEN_FILE, 'r') as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            return tok
+    except OSError:
+        pass
+    tok = secrets.token_hex(32)
+    try:
+        # O_EXCL: two helpers starting together cannot both write it, and the file
+        # never exists with looser permissions than 0o600 (POSIX; on Windows the
+        # per-user profile ACL applies).
+        fd = os.open(TOKEN_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        for _ in range(20):              # the other helper is mid-write: wait for it
+            try:
+                with open(TOKEN_FILE, 'r') as f:
+                    other = f.read().strip()
+                if len(other) >= 32:
+                    return other
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise
+    with os.fdopen(fd, 'w') as f:
+        f.write(tok)
+    return tok
+
+
+def _load_roots():
+    try:
+        with open(ROOTS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return {k: v for k, v in data.items() if k in artlist_broker.KINDS and isinstance(v, str)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _set_roots(new):
+    clean = {k: v.strip() for k, v in new.items()
+             if k in artlist_broker.KINDS and artlist_broker.is_local_abs_path(v)}
+    with _roots_lock:
+        _roots.clear()
+        _roots.update(clean)
+        try:
+            with open(ROOTS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(clean, f)
+        except OSError:
+            pass
+
+
+def _get_roots():
+    with _roots_lock:
+        return dict(_roots)
+
+
+TOKEN = _load_or_create_token()
+_roots.update(_load_roots())
+
+API_PREFIXES = ('/cli/', '/bridge/', '/pair')
+
+# Some userscript managers stamp their requests with the page's own origin. The
+# script runs on artlist.io, so that origin is the script talking, and it still
+# needs the token. Any other website is refused outright.
+TRUSTED_ORIGINS = ('https://artlist.io', 'https://www.artlist.io')
+
+# The userscript sends this header on /open. A page with no Origin header (an
+# <img src=...> pointed at /open) still gets past _from_a_web_page, but it
+# cannot add a custom header without a CORS preflight, which is never granted.
+OPEN_HEADER = 'X-Artlist-DL'
 
 # ---- opening a folder --------------------------------------------------------
 
@@ -129,22 +222,6 @@ def _force_foreground(hwnd):
             u.AttachThreadInput(this_thread, fg_thread, False)
 
 
-def is_local_abs_path(p):
-    """True for an absolute path on a local drive (C:\\..., or /... off Windows).
-
-    UNC and device paths (\\\\host\\share, //host/share, \\\\?\\...) are refused:
-    merely checking whether one exists makes Windows connect to that host and
-    offer it the user's login hash.
-    """
-    if not isinstance(p, str) or not p or '\0' in p:
-        return False
-    if p.startswith(('\\\\', '//', '/\\', '\\/')):
-        return False
-    if sys.platform == 'win32':
-        return len(p) >= 3 and p[0].isalpha() and p[1] == ':' and p[2] in '\\/'
-    return p.startswith('/')
-
-
 def open_folder(folder):
     """Show `folder` in the OS file manager, in front of whatever is on screen.
 
@@ -197,13 +274,31 @@ def open_folder(folder):
 
 class Handler(BaseHTTPRequestHandler):
 
+    timeout = 30   # idle sockets are dropped, so half-open connections cannot pile up
+
     def do_OPTIONS(self):
+        # Preflight for the token-gated API is refused outright: no web page is
+        # ever allowed to call it, so there is nothing to negotiate.
+        if urlparse(self.path).path.startswith(API_PREFIXES):
+            self._json(403, {'error': 'not available to web pages'})
+            return
         self._respond(204, b'')
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path.startswith(API_PREFIXES):
+            self._api('POST', path, parse_qs(urlparse(self.path).query))
+        else:
+            self._respond(404, b'Not found')
 
     def do_GET(self):
         global _tab_count
         path = urlparse(self.path).path
         qs   = parse_qs(urlparse(self.path).query)
+
+        if path.startswith(API_PREFIXES):
+            self._api('GET', path, qs)
+            return
 
         if path == '/ping':
             self._respond(200, b'artlist-dl-helper')
@@ -220,13 +315,14 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(200, b'OK')
 
         elif path == '/open':
-            if not self._from_userscript():
+            if self._from_a_web_page() or self.headers.get(OPEN_HEADER) != '1':
                 self._respond(403, b'Forbidden'); return
             folder = unquote(qs.get('path', [''])[0])
             if not folder:
                 self._respond(400, b'No path'); return
-            # Local drives only, and the path is not echoed back.
-            if not is_local_abs_path(folder) or not os.path.isdir(folder):
+            # Local drives only (a UNC path makes Windows open a network connection),
+            # and the path is not echoed back.
+            if not artlist_broker.is_local_abs_path(folder) or not os.path.isdir(folder):
                 self._respond(404, b'Folder not found')
                 return
             try:
@@ -238,40 +334,193 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._respond(404, b'Not found')
 
-    def _from_userscript(self):
-        """True only for the userscript's own request.
-
-        The Host check stops DNS rebinding (a hostile site re-pointing its own
-        name at 127.0.0.1); the custom header stops every other web page.
-        """
-        host = (self.headers.get('Host') or '').lower()
-        if host not in ('127.0.0.1:%d' % PORT, 'localhost:%d' % PORT):
-            return False
-        return self.headers.get(OPEN_HEADER) == '1'
-
     def _respond(self, code, body):
         self.send_response(code)
-        # No CORS headers: the script reaches the helper through Tampermonkey's
-        # own request channel, not the page, so nothing legitimate needs them.
-        # Without them a web page cannot read what the helper answers.
+        # No CORS headers: the script reaches these through Tampermonkey's request
+        # channel, not the page, so nothing legitimate needs them. Without them a web
+        # page cannot read what these endpoints answer.
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    # ---- token-gated CLI bridge API --------------------------------------------
+    # Deliberately no Access-Control-* headers anywhere below: the caller is the
+    # CLI (plain HTTP client) or the userscript (Tampermonkey's own request
+    # channel), and neither needs CORS. Leaving it off is what stops a web page
+    # from reading a response, even one it managed to trigger.
+
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _from_a_web_page(self):
+        """True for a request that a browser page made (or a DNS-rebinding trick).
+
+        A page always carries an http(s) Origin on anything that is not a plain
+        navigation, and a rebound hostname arrives with the wrong Host header.
+        The CLI sends neither an Origin nor anything but the loopback host.
+        """
+        host = (self.headers.get('Host') or '').lower()
+        if host not in ('127.0.0.1:%d' % PORT, 'localhost:%d' % PORT):
+            return True
+        origin = (self.headers.get('Origin') or '').lower()
+        if origin in TRUSTED_ORIGINS:
+            return False
+        return origin.startswith(('http://', 'https://')) or origin == 'null'
+
+    def _token_ok(self):
+        auth = self.headers.get('Authorization') or ''
+        given = auth[7:] if auth.lower().startswith('bearer ') else ''
+        return bool(given) and hmac.compare_digest(given.encode(), TOKEN.encode())
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_JSON_BODY:
+            raise ValueError('bad body size')
+        raw = self.rfile.read(n) if n else b'{}'
+        data = json.loads(raw.decode('utf-8') or '{}')
+        if not isinstance(data, dict):
+            raise ValueError('body must be an object')
+        return data
+
+    def _api(self, method, path, qs):
+        try:
+            if self._from_a_web_page():
+                self._json(403, {'error': 'not available to web pages'})
+                return
+            if path == '/pair':
+                self._pair(method)
+                return
+            if not self._token_ok():
+                self._json(401, {'error': 'missing or wrong token'})
+                return
+            self._route(method, path, qs)
+        except (ValueError, KeyError, TypeError) as e:
+            self._json(400, {'error': str(e)})
+        except Exception as e:   # never leave the caller hanging on a bug of ours
+            self._json(500, {'error': '%s: %s' % (type(e).__name__, e)})
+
+    def _pair(self, method):
+        # The custom header is what keeps web pages out: a page cannot add it without a
+        # CORS preflight, which this server always refuses. Without it a page could
+        # still fire a plain request (<script src=...>) that eats the pairing window.
+        if self.headers.get('X-Artlist-Pair') != '1' or method != 'GET' or not BROKER.pairing_open():
+            self._json(403, {'error': 'pairing is closed: run `artlist pair` first'})
+            return
+        BROKER.close_pairing()   # one hand-out per window; the token is shared by all tabs
+        self._json(200, {'token': TOKEN})
+
+    def _route(self, method, path, qs):
+        q = lambda k, d='': (qs.get(k) or [d])[0]
+        if method == 'GET' and path == '/cli/status':
+            st = BROKER.status()
+            st.update(helper_version=HELPER_VERSION,
+                      roots={k: bool(v) for k, v in _get_roots().items()})
+            self._json(200, st)
+        elif method == 'POST' and path == '/cli/pair':
+            self._json(200, {'open_for_s': BROKER.open_pairing(PAIR_WINDOW_S)})
+        elif method == 'POST' and path == '/cli/submit':
+            b = self._read_json()
+            ttl = min(float(b.get('ttl') or artlist_broker.DEFAULT_UNCLAIMED_TTL_S), 600.0)
+            cid = BROKER.submit(b.get('type'), b.get('args') or {}, tab=b.get('tab') or None, ttl=ttl)
+            self._json(200, {'id': cid})
+        elif method == 'GET' and path == '/cli/wait':
+            res = BROKER.wait(q('id'), min(float(q('timeout', '30')), CLI_WAIT_MAX_S))
+            self._json(200 if res else 404, res or {'error': 'unknown command id'})
+        elif method == 'GET' and path == '/bridge/poll':
+            tab = q('tab')
+            if not tab or len(tab) > 64:
+                raise ValueError('tab id required')
+            info = {'url': q('url')[:300], 'visible': q('visible') == '1', 'version': q('v')[:20]}
+            cmd = BROKER.poll(tab, info, min(float(q('wait', '20')), LONG_POLL_MAX_S))
+            self._json(200, {'cmd': cmd})
+        elif method == 'POST' and path == '/bridge/result':
+            b = self._read_json()
+            self._json(200, {'accepted': BROKER.complete(b['id'], b['tab'], bool(b.get('ok')), b.get('payload'))})
+        elif method == 'POST' and path == '/bridge/progress':
+            b = self._read_json()
+            self._json(200, {'accepted': BROKER.progress(b['id'], b['tab'], b.get('note', ''))})
+        elif method == 'POST' and path == '/bridge/release':
+            b = self._read_json()
+            self._json(200, {'accepted': BROKER.release(b['id'], b['tab'])})
+        elif method == 'POST' and path == '/bridge/roots':
+            _set_roots(self._read_json())
+            self._json(200, {'roots': {k: bool(v) for k, v in _get_roots().items()}})
+        elif method == 'POST' and path == '/bridge/save':
+            self._save(q('kind'), q('rel'), q('name'))
+        else:
+            self._json(404, {'error': 'no such endpoint'})
+
+    def _save(self, kind, rel, name):
+        """Write the request body under the user's download folder for `kind`."""
+        try:
+            target = artlist_broker.resolve_save_path(_get_roots(), kind, rel, name)
+        except artlist_broker.SaveError as e:
+            self._json(400, {'error': str(e)})
+            return
+        try:
+            n = int(self.headers.get('Content-Length') or -1)
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_SAVE_BYTES:
+            self._json(400, {'error': 'missing or oversized Content-Length'})
+            return
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        part = target + '.part'
+        got = 0
+        try:
+            with open(part, 'wb') as f:
+                while got < n:
+                    chunk = self.rfile.read(min(1 << 20, n - got))
+                    if not chunk:
+                        raise ValueError('connection closed after %d of %d bytes' % (got, n))
+                    f.write(chunk)
+                    got += len(chunk)
+            os.replace(part, target)   # a half-written file never has the final name
+        except Exception:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
+        self._json(200, {'path': target, 'bytes': got})
 
     def log_message(self, *_):
         pass   # stay silent
 
 # ---- entry point -------------------------------------------------------------
 
+class ExclusiveServer(ThreadingHTTPServer):
+    """On Windows, http.server's SO_REUSEADDR lets a second process bind the same port
+    and share it. That defeats the "already running" check (two helpers, two queues)
+    and lets another account take the port over while the helper is down. An exclusive
+    bind fixes both."""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if sys.platform == 'win32':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 if __name__ == '__main__':
     try:
         # Threaded: a shell call that takes a second must not hold up the next
         # /ping, which the userscript times out after 1 s.
-        _httpd = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+        _httpd = ExclusiveServer(('127.0.0.1', PORT), Handler)
         _httpd.serve_forever()
     except OSError as e:
-        # Port already in use → another instance is running, that's fine
-        if getattr(e, 'winerror', None) == 10048 or 'Address already in use' in str(e):
+        # Port already in use → another instance is running, that's fine.
+        # (10048 = address in use; 10013 = refused by the exclusive bind.)
+        if getattr(e, 'winerror', None) in (10048, 10013) or 'Address already in use' in str(e):
             pass
         else:
             raise

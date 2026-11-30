@@ -1,126 +1,99 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="Artlist DL logo" width="112" height="112">
+
 # Artlist DL
 
-A [Tampermonkey](https://www.tampermonkey.net/) userscript that adds **download buttons** to [Artlist.io](https://artlist.io) — for music, SFX, albums, packs, similar tracks, and stock footage — with folder routing, genre sorting, bulk "Download all", a footage resolution picker, and more.
+**Download buttons for Artlist.io music, sound effects and stock footage.**<br>
+One click per track, or a whole page at once, straight into your own folders.
 
-> ### Credit
-> This is a **vibe-coded** enhanced fork of [**xNasuni/artlist-downloader**](https://github.com/xNasuni/artlist-downloader) by **Mia (xNasuni)**.
-> All credit for the original work and the core download mechanism goes to her — this fork was built iteratively on top of that foundation.
+[![Latest release](https://img.shields.io/github/v/release/Monarchix/Artlist-Downloader?style=flat-square&color=ffc800&label=release)](https://github.com/Monarchix/Artlist-Downloader/releases/latest)
+[![Tests](https://img.shields.io/github/actions/workflow/status/Monarchix/Artlist-Downloader/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/Monarchix/Artlist-Downloader/actions/workflows/ci.yml)
+[![License: BSD-3-Clause](https://img.shields.io/github/license/Monarchix/Artlist-Downloader?style=flat-square&color=30d158)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/Monarchix/Artlist-Downloader?style=flat-square&color=ffc800)](https://github.com/Monarchix/Artlist-Downloader/stargazers)
+<br>
+[![Tampermonkey](https://img.shields.io/badge/Tampermonkey-userscript-00485B?style=flat-square&logo=tampermonkey&logoColor=white)](https://www.tampermonkey.net/)
+[![Chrome | Edge](https://img.shields.io/badge/Chrome%20%7C%20Edge-supported-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](docs/INSTALL.md)
+[![Windows helper](https://img.shields.io/badge/helper-Windows%20%2B%20Python%203-0078D4?style=flat-square&logo=windows&logoColor=white)](docs/INSTALL.md#3-optional-the-helper)
+[![No telemetry](https://img.shields.io/badge/telemetry-none-555?style=flat-square)](SECURITY.md)
 
----
+<br>
 
-## ✨ Features
+[![Install the script](https://img.shields.io/badge/Install%20the%20script-ffc800?style=for-the-badge&logo=tampermonkey&logoColor=black&labelColor=ffc800&color=111111)](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)
 
-- **Download buttons** on every music / SFX / album / pack / "similar" row
-- **Stock footage** download (preview HLS stream) with a **resolution picker**
-- **Footage packs** (story pages): download the entire pack in **one click**
-- **"Download all"** — grab a whole page at once (saved to a folder or a `.zip`)
-- **Direct-to-folder saving** — pick a folder once, files save straight there (no Save dialog)
-- Separate **Music / SFX / Footage** folders + optional **genre sub-folders**
-- **Related SFX** on a footage page download into the **same folder as the clip**
-- **Already-downloaded tracking** (yellow buttons) + **local folder sync**
-- **Download history** with **CSV / M3U** export
-- Optional **ID3 / Vorbis tag** embedding + cover art
-- **Pause / resume / retry** queue with per-track progress
-- A **"Saved" toast** that **auto-opens the folder** in Explorer the moment a download finishes — no click, no extra step (toggle it off in Settings if you'd rather click manually)
-- A clean **in-page settings panel** (gear button, bottom-right)
+[Install guide](docs/INSTALL.md) · [Usage guide](docs/USAGE.md) · [Command line](CLI.md) · [Report a bug](https://github.com/Monarchix/Artlist-Downloader/issues/new/choose)
+
+</div>
 
 ---
 
-## 📋 Requirements
+## What it does
 
-- **Google Chrome** or **Microsoft Edge** (the direct-to-folder saving needs the File System Access API)
-- **[Tampermonkey](https://www.tampermonkey.net/)** browser extension
-- **Python 3** — for the "Open folder" button to launch a real Windows Explorer window. Skippable, but then folder-opening falls back to a browser tab and needs Tampermonkey's "Allow access to file URLs" turned on
+Artlist DL is a [Tampermonkey](https://www.tampermonkey.net/) userscript. It adds a
+download button to every track, sound effect and footage clip on [artlist.io](https://artlist.io),
+and saves files straight into the folders you pick, sorted and named for you.
 
----
+<p align="center">
+  <b>🎵 Open any Artlist page</b> &nbsp;→&nbsp; <b>⬇️ Click a button (or Download all)</b> &nbsp;→&nbsp; <b>📁 File lands in your folder</b> &nbsp;→&nbsp; <b>📂 Folder opens</b>
+</p>
 
-## 🚀 Installation
+## Features
 
-### 1. Install Tampermonkey
-Get it for your browser from **[tampermonkey.net](https://www.tampermonkey.net/)**.
-
-### 2. Install the script
-Click this link — Tampermonkey will open an install page, then click **Install**:
-
-**➡️ [Install artlist-downloader.user.js](https://github.com/Monarchix/artlist-downloader/raw/main/artlist-downloader.user.js)**
-
-That's it. Open [artlist.io](https://artlist.io) and you'll see download buttons appear.
-
-### 3. Pick your download folders (recommended)
-Click the **gear button** (bottom-right of any Artlist page) → **Download folders** →
-choose a folder for **Music**, **SFX**, and **Footage**. Files then save straight there with no dialog.
-
----
-
-## 📂 Auto-open the save folder
-
-After a download, the toast opens the exact save folder by itself — no button click. Two things
-have to be in place:
-
-**1. Tell the script where the folder actually is.** Click the **gear button** → **Download
-folders** → paste the **full path** for each folder you use (e.g. `C:\Users\You\Music`) into the
-small text box under that folder's picker. Browsers deliberately never reveal the OS path of a
-folder you picked through a dialog, so the script cannot work this out on its own.
-
-**2. Install the helper** — see below. It's what turns the path into a real Explorer window.
-
-Turn the whole thing off under **Settings → Download folders → "Auto-open folder after download"**.
-With no path set, the toast still lists the saved files inline; it just can't open a folder view.
-
-### The helper (recommended — this is what makes "Open folder" work)
-
-1. **Install Python 3** from [python.org](https://www.python.org/downloads/) — tick **"Add
-   python.exe to PATH"** during install.
-2. **Double-click `setup_autostart.bat`** once. It prints four checks and tells you if any of them
-   fail. It registers an `artlist://` handler, adds a silent startup entry so the helper runs from
-   every login, and then proves the helper is answering before it says "Setup complete".
-3. Confirm in the script: **gear → Debug → Check helper** should read **"Helper running"**.
-
-If the helper is ever down mid-session, click **Open folder** on the toast (or **gear → Debug →
-Start helper**) and Chrome will ask *"Allow artlist.io to open Artlist DL Helper?"* — click
-**Open** and tick **Always allow**. That prompt only appears from a real click; that is why there
-is a button for it rather than the script doing it silently at page load.
-
-To remove it later, run **`uninstall_helper.bat`**.
-
-### Fallback without the helper
-
-With a full path set but no helper, the script opens a **browser tab** at the folder instead of an
-Explorer window. This needs one Chrome setting that is **off by default**: `chrome://extensions` →
-**Tampermonkey** → **Details** → enable **"Allow access to file URLs"**. Without it Chrome silently
-drops the tab and the toast will tell you so.
-
----
-
-## 🎬 Usage at a glance
-
-| Where | What you get |
+| | |
 |---|---|
-| Any track row | A colored download button (green = music, pink = SFX, blue = footage) |
-| Bottom-right | **⬇ Download all** for the current page/pack |
-| Footage clip | Click **Download** → pick a resolution → saves to `Footage/<Clip Name>/` |
-| Footage pack (story) | One click grabs every clip in the pack |
-| Yellow button with a ✓ | You already downloaded this one. **Click** opens its folder; **Shift + Click** downloads it again |
-| **⬇ Download all** on a mixed page | Skips what you already have and fetches only the new ones. **Shift + Click** the button to include everything |
+| ⬇️ **Download buttons everywhere** | Music, SFX, albums, packs, "similar" lists and stock footage |
+| 📦 **Download all** | A whole page or pack in one click, into a folder or a `.zip` |
+| 📁 **Straight to your folders** | Separate Music / SFX / Footage folders, optional genre sub-folders, no Save dialog |
+| 🎬 **Footage resolution picker** | Pick the size; footage packs download in one click |
+| ✅ **Remembers what you have** | Downloaded items turn yellow; "Download all" skips them |
+| 🏷️ **Tags and cover art** | Optional ID3 / Vorbis tags with artwork |
+| ⏯️ **Queue control** | Pause, resume and retry, with progress per track |
+| 📂 **Opens the folder for you** | A real Explorer window opens when a download finishes (with the helper) |
+| 🧾 **History** | Every download listed, exportable as CSV or M3U |
+| ⌨️ **Command line** | Search and download from a terminal, or let an AI assistant do it ([CLI.md](CLI.md)) |
 
-`Alt + Click` a button to copy its download URL instead of saving.
+## Get started
 
----
+1. **Install Tampermonkey** in Chrome or Edge from [tampermonkey.net](https://www.tampermonkey.net/).
+2. **Install the script.** Click **[Install the script](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)**, then **Install** on the page that opens.
+3. **Pick your folders.** On any Artlist page, click the gear button (bottom right) → **Download folders**.
+   → [Install guide](docs/INSTALL.md)
 
-## ⚠️ Disclaimer
+Optional: install the small **helper** so finished downloads open in Explorer and the
+command line works. → [Helper setup](docs/INSTALL.md#3-optional-the-helper)
 
-- Stock **footage** is downloaded as the **preview-quality HLS stream**, not the full 4K source
-  (the source files require a paid Artlist subscription and aren't exposed in the page).
+> [!TIP]
+> No download buttons? Make sure Tampermonkey is switched on and, in Chrome, that
+> **Allow User Scripts** is enabled for it (`chrome://extensions` → Tampermonkey → Details).
+
+## Documentation
+
+| Guide | What's inside |
+|---|---|
+| 📦 [Installation](docs/INSTALL.md) | Script, folders, the helper, updating, uninstalling |
+| 📘 [Usage](docs/USAGE.md) | Buttons, colors, shortcuts, Download all, footage, troubleshooting |
+| ⌨️ [Command line](CLI.md) | `artlist_cli.py`: search and download from a terminal |
+| 🔒 [Security](SECURITY.md) | What the helper can and can't do, and how to report a problem |
+| 🤝 [Contributing](CONTRIBUTING.md) | Running the tests and ground rules |
+
+## Good to know
+
+> [!NOTE]
+> Stock **footage** is saved from the **preview-quality** stream the page plays, not the
+> full 4K source (that needs a paid Artlist subscription and isn't in the page).
+
 - This tool is for **personal and educational use**. Respect [Artlist's Terms of Service](https://artlist.io/terms)
   and only download content you're entitled to.
+- Nothing is sent anywhere else: the script talks only to artlist.io, and the optional
+  helper listens only on your own PC (`127.0.0.1`).
 
----
+## Credits
 
-## 📜 License
+A vibe-coded, enhanced fork of [**xNasuni/artlist-downloader**](https://github.com/xNasuni/artlist-downloader)
+by **Mia (xNasuni)**. All credit for the original work and the core download mechanism goes to her.
+Fork and enhancements by [Monarchix](https://github.com/Monarchix).
 
-[BSD 3-Clause](LICENSE). Original work © **Mia (xNasuni)**; fork modifications © **Monarchix**.
+## License
 
-## 🙏 Credits
-
-- **Original author:** [Mia (xNasuni)](https://github.com/xNasuni/artlist-downloader) — the core script this fork is based on.
-- **Fork & enhancements:** [Monarchix](https://github.com/Monarchix).
+[BSD 3-Clause](LICENSE). Original work © Mia (xNasuni); fork modifications © Monarchix.
+Artlist DL is an independent project, not made by or affiliated with Artlist.

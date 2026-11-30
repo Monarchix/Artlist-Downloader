@@ -7,6 +7,7 @@ set "VBS=%DIR%\artlist_launcher.vbs"
 set "WATCHDOG=%DIR%\artlist_watchdog.vbs"
 set "TASK=Artlist DL Helper Watchdog"
 set "HELPER=%DIR%\artlist_helper.py"
+set "BROKER=%DIR%\artlist_broker.py"
 set "STARTUP=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
 set "SHIM=%STARTUP%\Artlist DL Helper.vbs"
 set "LEGACY=%STARTUP%\Artlist DL Helper.bat"
@@ -19,6 +20,7 @@ echo.
 if not exist "%VBS%" goto :missing
 if not exist "%WATCHDOG%" goto :missing
 if not exist "%HELPER%" goto :missing
+if not exist "%BROKER%" goto :missing
 echo [1/5] Found launcher, watchdog and helper in %DIR%
 
 :: ---- 2. Register artlist:// protocol handler (current user, no admin) -------
@@ -90,6 +92,7 @@ echo [FAILED] Expected these files next to this script:
 echo            %VBS%
 echo            %WATCHDOG%
 echo            %HELPER%
+echo            %BROKER%
 echo.
 echo Run setup_autostart.bat from the folder it was downloaded into.
 echo.

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Userscript syntax
+        run: node --check artlist-downloader.user.js
+      - name: Script logic tests
+        run: |
+          node tools/test-bridge-core.js
+          node tools/test-download-log.js
+      - name: Helper and CLI tests
+        run: |
+          python tools/test_broker.py
+          python tools/test_e2e.py

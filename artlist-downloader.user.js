@@ -16,8 +16,8 @@
 // @connect     fonts.googleapis.com
 // @connect     fonts.gstatic.com
 // @connect     127.0.0.1
-// @require     https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js
-// @version     1.3.1
+// @require     https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js#sha256=c9e4a52bac18aee4f3f90d05fbca603f5b0f5bf1ce8c45e60bb4ed3a2cb2ed86
+// @version     1.4.0
 // @run-at      document-start
 // @updateURL   https://github.com/Monarchix/artlist-downloader/raw/main/artlist-downloader.user.js
 // @downloadURL https://github.com/Monarchix/artlist-downloader/raw/main/artlist-downloader.user.js
@@ -80,7 +80,7 @@ var SingleSongData = 'none'
  * the page-type / data-type matching that the download mechanism depends on.
  * ========================================================================== */
 
-const ARTLIST_DL_VERSION = '1.3.1'
+const ARTLIST_DL_VERSION = '1.4.0'
 
 // ---- Settings -------------------------------------------------------------
 const SETTINGS_KEY = 'artlist-dl-settings'
@@ -101,6 +101,8 @@ const DEFAULT_SETTINGS = {
     downloadAllCap: 25, // confirm before bulk-downloading more than this many
     autoSyncFolders: true, // scan output folders on startup to mark local files yellow
     defaultFootageResolution: '1080p', // preferred resolution for bulk footage download
+    cliBridge: true, // let the command-line tool (artlist_cli.py) drive this script via the helper
+    cliEval: false, // ...and, separately, run arbitrary JavaScript in the page (settings panel only)
     autoOpenFolder: true, // auto-open Explorer/Finder via the helper after each save, no click needed
     // Full OS paths for "open folder" quick-launch (user pastes once, never re-enters)
     'folderPath.music': '',
@@ -3437,6 +3439,17 @@ function adlBuildBody(body) {
     renderHistory()
     body.appendChild(hist.card)
 
+    // ---- Command line card --------------------------------------------------
+    const cli = adlSection('Command line')
+    cli.body.appendChild(adlEl('p', { class: 'adl-hint', text: BridgeStatusText() }))
+    cli.body.appendChild(adlToggle('Let artlist_cli.py control this script', 'cliBridge'))
+    cli.body.appendChild(adlToggle('Allow it to run JavaScript in the page', 'cliEval'))
+    cli.body.appendChild(adlEl('p', {
+        class: 'adl-hint',
+        text: 'Search, download and inspect from a terminal. The second switch lets it run any code in artlist.io pages, so leave it off unless you are using that.'
+    }))
+    body.appendChild(cli.card)
+
     const dbg = adlSection('Debug')
     // Helper status row
     const helperStatus = adlEl('p', {
@@ -3623,10 +3636,21 @@ function RegisterMenu() {
 try {
     unsafeWindow.ArtlistDL = {
         version: ARTLIST_DL_VERSION,
+        // Folder paths stay out: other scripts on the page could read the
+        // Windows user name from them.
         get settings() {
-            return Object.assign({}, SETTINGS)
+            const copy = {}
+            for (const key of Object.keys(SETTINGS)) {
+                if (key.indexOf('folderPath') !== 0) copy[key] = SETTINGS[key]
+            }
+            return copy
         },
+        // Page scripts can reach this handle, so it may not touch the switches that
+        // grant the command line its powers, nor where files are written.
         set(key, value) {
+            if (BRIDGE_DENIED_SETTINGS.indexOf(key) !== -1 || String(key).indexOf('folderPath.') === 0) {
+                throw new Error(key + ' can only be changed in the script settings panel')
+            }
             return SetSetting(key, value)
         },
         get errors() {
@@ -3888,6 +3912,673 @@ unsafeWindow.addEventListener('pagehide', () => {
         })
     } catch (e) {}
 }, { once: true })
+
+// ---- CLI bridge: pure core ---------------------------------------------------
+// Everything between the markers is free of DOM, storage and network so that
+// tools/test-bridge-core.js can evaluate it on its own. The bridge proper (poll
+// loop, command handlers, saving) is below it and uses these.
+// <cli-bridge-core>
+const BRIDGE_KINDS = ['music', 'sfx', 'footage']
+
+// Music lives on the v2 endpoint (v1 does not know its enum types); SFX and
+// footage are on v1. Verified against the live API from an artlist.io page.
+const BRIDGE_ENDPOINTS = {
+    music: 'https://search-api.artlist.io/v2/graphql',
+    sfx: 'https://search-api.artlist.io/v1/graphql',
+    footage: 'https://search-api.artlist.io/v1/graphql'
+}
+
+const BRIDGE_QUERIES = {
+    music: `query SongList($page: Int!, $songSortType: SongSortType!, $take: Int!, $vocalType: VocalType!, $categoryIds: [Int], $excludedCategoryIds: [Int], $searchTerm: String, $isWithStemsOnly: Boolean) {
+  songList(page: $page, songSortType: $songSortType, take: $take, vocalType: $vocalType, categoryIds: $categoryIds, excludedCategoryIds: $excludedCategoryIds, searchTerm: $searchTerm, isWithStemsOnly: $isWithStemsOnly) {
+    songs { albumThumbFilePath albumImageFilePath albumId albumName albumNameForURL artistId artistName duration durationTime explicit featuredArtists isOriginal isNew nameForURL originalVersionID primaryArtists assetTypeId sitePlayableFilePath songName songId waveSurferFilePath numberOfStems isPreRelease officialReleaseDate genreCategories { id name parentName } hook30End hook30Start }
+    totalResults
+  }
+}`,
+    sfx: `query SfxList($categoryIds: String!, $page: Float!, $tags: String!, $term: String!, $sortBy: SfxListRequestSortByOptions!) {
+  sfxList(categoryIds: $categoryIds, page: $page, tags: $tags, term: $term, sortBy: $sortBy) {
+    page
+    songs { albumId albumImageFilePath albumName albumNameForURL artistId artistName assetTypeId durationTime grandChildCategories { id name parentName } isNew nameForURL sitePlayableFilePath songId songName waveSurferFilePath }
+  }
+}`,
+    footage: `query ClipList($filterCategories: [Int!], $searchTerms: [String], $sortType: Int, $queryType: Int, $page: Int, $includeAIContent: Boolean) {
+  clipList(filterCategories: $filterCategories, searchTerms: $searchTerms, sortType: $sortType, queryType: $queryType, page: $page, includeAIContent: $includeAIContent) {
+    exactResults { id clipName clipNameForUrl thumbnailUrl clipPath isNew filmMakerDisplayName storyId storyNameForURL storyName duration width height orientation isMadeWithAi availableFormats { id displayName } filmMakerId filmMakerNameForUrl }
+  }
+}`
+}
+
+function BridgeInt(v, dflt, lo, hi) {
+    const n = Number.parseInt(v, 10)
+    if (!Number.isFinite(n)) return dflt
+    return Math.max(lo, Math.min(hi, n))
+}
+
+function BridgeSearchVariables(kind, a) {
+    const page = BridgeInt(a.page, 1, 1, 1000)
+    const term = String(a.query == null ? '' : a.query).slice(0, 200)
+    const cats = (Array.isArray(a.categories) ? a.categories : [])
+        .map(c => Number.parseInt(c, 10))
+        .filter(Number.isFinite)
+        .slice(0, 20)
+    const sort = a.sort == null ? '' : String(a.sort).toUpperCase().replace(/[^A-Z_0-9]/g, '')
+    if (kind === 'music') {
+        return {
+            page,
+            take: BridgeInt(a.take, 20, 1, 100),
+            songSortType: sort || 'STAFF_PICKS',
+            vocalType: 'VOCAL_AND_INSTRUMENTS',
+            categoryIds: cats,
+            excludedCategoryIds: [],
+            searchTerm: term || null,
+            isWithStemsOnly: false
+        }
+    }
+    if (kind === 'sfx') {
+        return { categoryIds: cats.join(','), page, sortBy: sort || 'STAFF_PICKS', tags: '', term }
+    }
+    if (kind === 'footage') {
+        return {
+            filterCategories: cats,
+            includeAIContent: true,
+            page,
+            queryType: 1,
+            searchTerms: term ? [term] : [],
+            sortType: BridgeInt(sort, 1, 1, 20)
+        }
+    }
+    throw new Error('unknown kind: ' + kind)
+}
+
+// Pull the list (and total, when the API gives one) out of a GraphQL response.
+function BridgeExtract(kind, body) {
+    if (body && Array.isArray(body.errors) && body.errors.length) {
+        throw new Error('Artlist API: ' + String(body.errors[0].message || 'error').slice(0, 200))
+    }
+    const d = (body && body.data) || {}
+    if (kind === 'music') {
+        const l = d.songList || {}
+        return { raws: l.songs || [], total: l.totalResults == null ? null : l.totalResults }
+    }
+    if (kind === 'sfx') return { raws: (d.sfxList || {}).songs || [], total: null }
+    if (kind === 'footage') return { raws: (d.clipList || {}).exactResults || [], total: null }
+    throw new Error('unknown kind: ' + kind)
+}
+
+function BridgeGenres(kind, raw) {
+    const list = kind === 'sfx' ? raw.grandChildCategories : raw.genreCategories
+    return (Array.isArray(list) ? list : []).map(c => c && c.name).filter(Boolean)
+}
+
+// The id a person types: artist.album.song for audio, f.<id> for footage. It is
+// the same id the script's history and badges use.
+function BridgeItemId(kind, raw) {
+    if (kind === 'footage') return raw.id != null ? 'f.' + raw.id : null
+    const parts = [raw.artistId, raw.albumId, raw.songId].filter(p => p != null).map(String)
+    return parts.length ? parts.join('.') : null
+}
+
+// The raw object as the script's tagging/folder code expects it: genres under a
+// name it reads (GENRE_FIELDS), so folder sorting works without a page row.
+function BridgeEnrich(kind, raw) {
+    return kind === 'footage' ? raw : Object.assign({}, raw, { genres: BridgeGenres(kind, raw) })
+}
+
+function BridgeNormalizeItem(kind, raw, isDownloaded) {
+    const id = BridgeItemId(kind, raw)
+    if (kind === 'footage') {
+        return {
+            id,
+            kind,
+            title: raw.clipName || '',
+            artist: raw.filmMakerDisplayName || '',
+            album: raw.storyName || '',
+            seconds: raw.duration != null ? Math.round(raw.duration / 100) / 10 : null,
+            width: raw.width || null,
+            height: raw.height || null,
+            formats: (raw.availableFormats || []).map(f => f.displayName),
+            genres: [],
+            downloaded: !!(id && isDownloaded(id)),
+            pageUrl: 'https://artlist.io/stock-footage/clip/' + (raw.clipNameForUrl || 'clip') + '/' + raw.id
+        }
+    }
+    const path = kind === 'sfx' ? '/sfx/track/' : '/royalty-free-music/song/'
+    return {
+        id,
+        kind,
+        title: raw.songName || '',
+        artist: raw.artistName || '',
+        album: raw.albumName || '',
+        seconds: raw.durationTime != null ? raw.durationTime : null,
+        genres: BridgeGenres(kind, raw),
+        downloaded: !!(id && isDownloaded(id)),
+        pageUrl: 'https://artlist.io' + path + (raw.nameForURL || 'song') + '/' + raw.songId
+    }
+}
+
+// Only artlist.io over https: what a downloaded asset may be fetched from, and
+// where the tab may be sent.
+function BridgeHostAllowed(url) {
+    try {
+        const u = new URL(url)
+        return u.protocol === 'https:' && /(^|\.)artlist\.io$/i.test(u.hostname)
+    } catch (e) {
+        return false
+    }
+}
+
+// A setting the command line may change: it has to exist, keep its type, and not
+// be one of the switches that grant the command line its own powers.
+function BridgeCheckSetting(defaults, denied, key, value) {
+    if (typeof key !== 'string' || !Object.prototype.hasOwnProperty.call(defaults, key)) {
+        throw new Error('unknown setting: ' + key)
+    }
+    if (denied.indexOf(key) !== -1) {
+        throw new Error(key + ' can only be changed in the script settings panel')
+    }
+    const want = typeof defaults[key]
+    if (typeof value !== want) throw new Error(key + ' must be a ' + want)
+    return value
+}
+
+// Turn anything a page script can return into plain JSON: DOM nodes become a
+// short description, cycles and functions are flattened, and the whole thing is
+// cut off at maxChars so a stray document.body cannot flood the result.
+function BridgeSafeJson(value, maxChars) {
+    const seen = new WeakSet()
+    const walk = (v, depth) => {
+        if (v === null || v === undefined) return null
+        const t = typeof v
+        if (t === 'string') return v.length > 5000 ? v.slice(0, 5000) + '...' : v
+        if (t === 'number') return Number.isFinite(v) ? v : String(v)
+        if (t === 'boolean') return v
+        if (t === 'bigint') return v.toString()
+        if (t === 'function') return '[function ' + (v.name || 'anonymous') + ']'
+        if (t === 'symbol') return v.toString()
+        if (seen.has(v)) return '[circular]'
+        if (depth > 6) return '[too deep]'
+        seen.add(v)
+        // Values from page code come from another JavaScript realm (the page's, not
+        // the script sandbox's), where `instanceof Map/Error/Node` is false. Go by
+        // Object.prototype.toString and by shape instead, which hold in every realm.
+        const tag = Object.prototype.toString.call(v)
+        if (typeof v.nodeType === 'number' && typeof v.nodeName === 'string') {
+            const id = v.id ? '#' + v.id : ''
+            const cls = typeof v.className === 'string' && v.className ? '.' + v.className.trim().split(/\s+/).join('.') : ''
+            return '<' + String(v.nodeName || '').toLowerCase() + id + cls + '>'
+        }
+        if (tag === '[object Error]' || tag === '[object DOMException]') return { name: v.name, message: v.message }
+        if (Array.isArray(v)) return v.slice(0, 500).map(x => walk(x, depth + 1))
+        if (tag === '[object Map]') return walk(Array.from(v.entries()), depth)
+        if (tag === '[object Set]') return walk(Array.from(v.values()), depth)
+        if (tag === '[object ArrayBuffer]' || (typeof v.byteLength === 'number' && typeof v.buffer === 'object')) {
+            return '[binary ' + v.byteLength + ' bytes]'
+        }
+        const out = {}
+        for (const k of Object.keys(v).slice(0, 200)) {
+            try { out[k] = walk(v[k], depth + 1) } catch (e) { out[k] = '[unreadable]' }
+        }
+        return out
+    }
+    const plain = walk(value, 0)
+    const text = JSON.stringify(plain === undefined ? null : plain)
+    if (text.length <= maxChars) return plain
+    return { truncated: true, chars: text.length, preview: text.slice(0, maxChars) }
+}
+// </cli-bridge-core>
+
+// ---- CLI bridge: the poll loop and command handlers ---------------------------
+// The script polls the local helper for commands that `artlist_cli.py` queued,
+// runs them here in the real page, and posts the result back. See CLI.md.
+//
+// Trust model: the helper only talks to holders of a token. The token reaches
+// this script once, through /pair, which answers only for a few minutes after the
+// user ran `artlist pair` and whose reply no web page can read. `cliBridge` turns
+// the whole thing off; `cliEval` (arbitrary JavaScript) is a separate switch that
+// only the settings panel can flip, never the command line itself.
+const BRIDGE_TOKEN_KEY = 'artlist-dl-bridge-token'
+const BRIDGE_POLL_WAIT_S = 20
+const BRIDGE_DENIED_SETTINGS = ['cliBridge', 'cliEval']
+const BRIDGE_MAX_ITEMS = 50
+const BRIDGE_RESULT_CHARS = 1000000
+const BRIDGE_RELEASED = { released: true }
+
+const _bridgeState = { paired: false, lastPoll: 0, lastCommand: '', lastError: '' }
+
+function BridgeTabId() {
+    try {
+        let id = unsafeWindow.sessionStorage.getItem('artlist-dl-tab')
+        if (!id) {
+            id = 't' + Math.random().toString(36).slice(2, 10)
+            unsafeWindow.sessionStorage.setItem('artlist-dl-tab', id)
+        }
+        return /^t[a-z0-9]{1,20}$/.test(id) ? id : 't-invalid'   // storage is writable by page scripts
+    } catch (e) {
+        return 't-nostorage'
+    }
+}
+
+function BridgeSleep(ms) {
+    return new Promise(r => setTimeout(r, ms))
+}
+
+// One request to the helper. Never throws: status 0 means "could not reach it".
+function BridgeRequest(method, path, opts) {
+    opts = opts || {}
+    return new Promise(resolve => {
+        if (typeof GM_xmlhttpRequest === 'undefined') { resolve({ status: 0, json: null }); return }
+        const headers = Object.assign({}, opts.headers || {})
+        const token = opts.noAuth ? '' : gmGet(BRIDGE_TOKEN_KEY, '')
+        if (token) headers.Authorization = 'Bearer ' + token
+        let data
+        if (opts.raw !== undefined) data = opts.raw
+        else if (opts.body != null) { data = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json' }
+        try {
+            GM_xmlhttpRequest({
+                method,
+                url: HELPER_ORIGIN + path,
+                headers,
+                data,
+                timeout: opts.timeout || 15000,
+                onload: r => {
+                    let json = null
+                    try { json = JSON.parse(r.responseText) } catch (e) {}
+                    resolve({ status: r.status, json })
+                },
+                onerror: () => resolve({ status: 0, json: null }),
+                ontimeout: () => resolve({ status: 0, json: null })
+            })
+        } catch (e) {
+            resolve({ status: 0, json: null })
+        }
+    })
+}
+
+async function BridgeTryPair() {
+    const res = await BridgeRequest('GET', '/pair', { noAuth: true, timeout: 4000, headers: { 'X-Artlist-Pair': '1' } })
+    const token = res.status === 200 && res.json && res.json.token
+    if (typeof token === 'string' && token.length >= 32) {
+        gmSet(BRIDGE_TOKEN_KEY, token)
+        LogDebug('CLI bridge paired')
+        return token
+    }
+    return ''
+}
+
+function BridgeSyncRoots() {
+    const roots = {}
+    for (const k of BRIDGE_KINDS) roots[k] = (GetSetting('folderPath.' + k) || '').trim()
+    return BridgeRequest('POST', '/bridge/roots', { body: roots })
+}
+
+function BridgeReleaseCommand(cmd) {
+    return BridgeRequest('POST', '/bridge/release', { body: { id: cmd.id, tab: BridgeTabId() } })
+}
+
+// ---- page helpers ---------------------------------------------------------------
+function BridgePageInfo() {
+    const d = unsafeWindow.document
+    const rows = d.querySelectorAll(
+        '[data-testid=audio-row-slot],[data-testid=SongVariantsWrapper],[data-testid=AudioRow],[data-testid=AlbumRow]'
+    )
+    const allBtn = d.getElementById('artlist-dl-all')
+    const folders = {}
+    for (const k of BRIDGE_KINDS) folders[k] = HasFolderPath(k)
+    return {
+        version: ARTLIST_DL_VERSION,
+        tab: BridgeTabId(),
+        url: unsafeWindow.location.href,
+        title: d.title,
+        pagetype: GetPagetype(),
+        visibility: d.visibilityState,
+        rows: rows.length,
+        titles: Array.from(d.querySelectorAll('[data-testid=audio-name]'))
+            .slice(0, 10)
+            .map(e => (e.textContent || '').trim()),
+        downloadAllButton: allBtn ? (allBtn.textContent || '').trim() : null,
+        folders,
+        cliEval: !!GetSetting('cliEval')
+    }
+}
+
+async function BridgeWaitFor(test, ms) {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+        if (test()) return true
+        await BridgeSleep(250)
+    }
+    return false
+}
+
+// ---- searching -------------------------------------------------------------------
+async function BridgeSearch(args) {
+    const kind = args.kind
+    if (BRIDGE_KINDS.indexOf(kind) === -1) throw new Error('kind must be music, sfx or footage')
+    const variables = BridgeSearchVariables(kind, args)
+    const res = await fetch(BRIDGE_ENDPOINTS[kind], {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query: BRIDGE_QUERIES[kind], variables })
+    })
+    let body = null
+    try { body = await res.json() } catch (e) {}
+    if (!res.ok && !(body && body.errors)) throw new Error('Artlist search answered HTTP ' + res.status)
+    const { raws, total } = BridgeExtract(kind, body)
+    const enriched = raws.map(r => BridgeEnrich(kind, r))
+    return {
+        kind,
+        query: args.query || '',
+        page: variables.page,
+        total,
+        count: enriched.length,
+        items: enriched.map(r => BridgeNormalizeItem(kind, r, IsDownloaded)),
+        raw: enriched
+    }
+}
+
+// ---- saving through the helper ---------------------------------------------------
+// The helper writes straight into the folder set in the settings, so a command
+// never needs the browser's folder permission or a save dialog (both want a click).
+async function BridgeSave(kind, category, filename, blob) {
+    if (!HasFolderPath(kind)) {
+        throw new Error('no download folder set for ' + kind + ': paste the full path under Settings > Download folders')
+    }
+    await BridgeSyncRoots()
+    const q =
+        '?kind=' + encodeURIComponent(kind) +
+        '&rel=' + encodeURIComponent((category || []).join('/')) +
+        '&name=' + encodeURIComponent(filename)
+    const res = await BridgeRequest('POST', '/bridge/save' + q, {
+        raw: blob,
+        headers: { 'Content-Type': 'application/octet-stream' },
+        timeout: 15 * 60 * 1000
+    })
+    if (res.status !== 200 || !res.json || !res.json.path) {
+        const why = (res.json && res.json.error) || (res.status ? 'HTTP ' + res.status : 'helper not reachable')
+        throw new Error('helper could not save the file: ' + why)
+    }
+    return res.json
+}
+
+function BridgeLogOk(tags, kind, filename, category) {
+    if (tags && tags.id) MarkDownloaded(tags.id, tags.title, tags.artist, tags.album)
+    RecordDownload({ ...EntryFromTags(tags, kind, filename, (category || []).join('/')), status: 'ok' })
+}
+
+function BridgeLogFailed(tags, kind, baseName, category, err, retry) {
+    RecordDownload({
+        ...EntryFromTags(tags, kind, baseName, (category || []).join('/')),
+        status: 'failed',
+        error: err && err.message ? err.message : String(err),
+        retry
+    })
+}
+
+async function BridgeSaveAudio(p) {
+    if (!BridgeHostAllowed(p.url)) throw new Error('refusing to fetch from outside artlist.io')
+    try {
+        const { blob, contentType } = await FetchBlob(p.url)
+        const ext = GetSetting('autoDetectExtension') ? ExtFromContentType(contentType, p.url) : 'aac'
+        const data = await MaybeEmbedTags(blob, ext, p.tags)
+        const filename = SanitizeFilename(p.baseName) + '.' + ext
+        const saved = await BridgeSave(p.kind, p.category, filename, data)
+        BridgeLogOk(p.tags, p.kind, filename, p.category)
+        return { path: saved.path, bytes: saved.bytes }
+    } catch (e) {
+        BridgeLogFailed(p.tags, p.kind, p.baseName, p.category, e,
+            { type: 'audio', url: p.url, baseName: p.baseName, tags: p.tags, category: p.category, kind: p.kind })
+        throw e
+    }
+}
+
+async function BridgeSaveHls(p, note) {
+    if (!BridgeHostAllowed(p.url)) throw new Error('refusing to fetch from outside artlist.io')
+    try {
+        const variants = await GetClipVariants(p.url)
+        const variant = PickHlsVariant(variants, p.target || GetSetting('defaultFootageResolution') || '1080p')
+        if (!variant) throw new Error('no downloadable stream for this clip')
+        const label = VariantLabel(variant)
+        const blob = await DownloadHlsAsBlob(variant.url, (done, total) => {
+            if (note && (done === total || done % 25 === 0)) note('  segment ' + done + '/' + total + ' (' + label + ')')
+        })
+        const filename = SanitizeFilename(p.baseName(label)) + '.ts'
+        const saved = await BridgeSave('footage', p.category, filename, blob)
+        BridgeLogOk(p.tags, 'footage', filename, p.category)
+        return { path: saved.path, bytes: saved.bytes, resolution: label }
+    } catch (e) {
+        BridgeLogFailed(p.tags, 'footage', p.baseName(p.target || ''), p.category, e,
+            { type: 'hls', url: p.url, baseName: p.baseName(p.target || ''), tags: p.tags, category: p.category, target: p.target })
+        throw e
+    }
+}
+
+async function BridgeDownloadOne(kind, raw, args, note) {
+    if (kind === 'footage') {
+        const norm = NormalizeClipData(raw)
+        if (!norm || !norm.hlsUrl) throw new Error('this clip has no preview stream')
+        return BridgeSaveHls({
+            url: norm.hlsUrl,
+            tags: BuildFootageTags(norm),
+            category: GetCategory(norm, null),
+            target: args.resolution || '',
+            baseName: label => MakeFootageFilename(norm, label)
+        }, note)
+    }
+    const data = BridgeEnrich(kind, raw)
+    const tags = BuildTags(data)
+    if (tags && !BridgeHostAllowed(tags.coverUrl)) tags.coverUrl = ''
+    return BridgeSaveAudio({
+        kind,
+        url: data.sitePlayableFilePath,
+        tags,
+        baseName: MakeFilename(data, kind === 'sfx' ? SFX_PAGETYPE : MUSIC_PAGETYPE),
+        category: GetCategory(data, null)
+    })
+}
+
+async function BridgeDownload(args, ctx) {
+    const kind = args.kind
+    if (BRIDGE_KINDS.indexOf(kind) === -1) throw new Error('kind must be music, sfx or footage')
+    const items = Array.isArray(args.items) ? args.items : []
+    if (!items.length) throw new Error('nothing to download')
+    if (items.length > BRIDGE_MAX_ITEMS) throw new Error('at most ' + BRIDGE_MAX_ITEMS + ' items per command')
+
+    const results = []
+    for (let i = 0; i < items.length; i++) {
+        const raw = items[i]
+        const id = raw && BridgeItemId(kind, raw)
+        if (!id) { results.push({ id: null, status: 'failed', error: 'not a search result' }); continue }
+        if (!args.force && IsDownloaded(id)) {
+            results.push({ id, status: 'skipped', reason: 'already downloaded (use --force)' })
+            continue
+        }
+        ctx.note('downloading ' + (i + 1) + '/' + items.length + ': ' + (raw.songName || raw.clipName || id), true)
+        try {
+            const r = await BridgeDownloadOne(kind, raw, args, ctx.note)
+            results.push({ id, status: 'saved', ...r })
+        } catch (e) {
+            RecordError('BridgeDownload', e, { id })
+            results.push({ id, status: 'failed', error: e && e.message ? e.message : String(e) })
+        }
+    }
+    ReapplyDownloadedStyles()
+    const count = s => results.filter(r => r.status === s).length
+    return { saved: count('saved'), skipped: count('skipped'), failed: count('failed'), results }
+}
+
+// Retry whatever the log says failed, straight to disk (no save dialog to fight).
+async function BridgeRetryFailed(args, ctx) {
+    const failed = LogFailed(DownloadLog).filter(e => e.retry)
+    const results = []
+    for (let i = 0; i < failed.length; i++) {
+        const e = failed[i]
+        const r = e.retry
+        ctx.note('retrying ' + (i + 1) + '/' + failed.length + ': ' + (e.title || e.file), true)
+        try {
+            const out = r.type === 'hls'
+                ? await BridgeSaveHls({ url: r.url, tags: r.tags, category: r.category, target: r.target, baseName: () => r.baseName }, ctx.note)
+                : await BridgeSaveAudio({ kind: r.kind || e.kind, url: r.url, tags: r.tags, baseName: r.baseName, category: r.category })
+            results.push({ id: e.id, status: 'saved', ...out })
+        } catch (err) {
+            results.push({ id: e.id, status: 'failed', error: err && err.message ? err.message : String(err) })
+        }
+    }
+    ReapplyDownloadedStyles()
+    return { retried: results.length, results }
+}
+
+// ---- other commands ---------------------------------------------------------------
+async function BridgeOpen(args, ctx) {
+    if (!BridgeHostAllowed(args.url)) throw new Error('only https://artlist.io pages can be opened')
+    const target = new URL(args.url)
+    const here = unsafeWindow.location
+    const norm = u => (u.origin + u.pathname.replace(/\/+$/, '') + u.search)
+    const arrived = norm(target) === norm(here) || ctx.cmd.resumes >= 1   // a redirect still counts
+    if (!arrived) {
+        // Hand the command back first: navigating destroys this page instance, and
+        // the helper gives it to this same tab's next one to finish.
+        const ok = await BridgeReleaseCommand(ctx.cmd)
+        if (!ok.json || !ok.json.accepted) throw new Error('could not hand the command over before navigating')
+        unsafeWindow.location.assign(target.href)
+        return BRIDGE_RELEASED
+    }
+    await BridgeWaitFor(() => unsafeWindow.document.readyState === 'complete', 20000)
+    await BridgeSleep(1500)
+    return BridgePageInfo()
+}
+
+async function BridgeEval(args) {
+    if (!GetSetting('cliEval')) {
+        throw new Error('eval is off: turn on "Allow the command line to run JavaScript" in the script settings panel first')
+    }
+    const code = String(args.code || '')
+    if (!code.trim()) throw new Error('no code given')
+    const build = (F, body) => new F('return (async () => {' + body + '\n})()')
+    // Try it as one expression first (the common case), then as a function body.
+    const attempts = ['return (' + code + '\n)', code]
+    let fn = null
+    let lastErr = null
+    for (const F of [unsafeWindow.Function, Function]) {   // page world first; script world if the page's CSP forbids eval
+        for (const body of attempts) {
+            try { fn = build(F, body); break } catch (e) { lastErr = e }
+        }
+        if (fn) break
+    }
+    if (!fn) throw new Error('could not compile the code: ' + (lastErr && lastErr.message))
+    return BridgeSafeJson(await fn(), BRIDGE_RESULT_CHARS)
+}
+
+const BRIDGE_HANDLERS = {
+    ping: async () => BridgePageInfo(),
+    page: async () => BridgePageInfo(),
+    search: async args => BridgeSearch(args),
+    download: BridgeDownload,
+    'retry-failed': BridgeRetryFailed,
+    open: BridgeOpen,
+    eval: async args => BridgeEval(args),
+    'settings-get': async args => {
+        if (args.key) return { key: args.key, value: GetSetting(args.key) }
+        return Object.assign({}, DEFAULT_SETTINGS, SETTINGS)
+    },
+    'settings-set': async args => {
+        const value = BridgeCheckSetting(DEFAULT_SETTINGS, BRIDGE_DENIED_SETTINGS, args.key, args.value)
+        SetSetting(args.key, value)
+        if (String(args.key).indexOf('folderPath.') === 0) await BridgeSyncRoots()
+        return { key: args.key, value: GetSetting(args.key) }
+    },
+    history: async args => {
+        const limit = BridgeInt(args.limit, 20, 1, 200)
+        let rows = args.failed ? LogFailed(DownloadLog) : DownloadLog
+        rows = rows.slice(-limit).reverse().map(e => {
+            const { retry, ...rest } = e
+            return rest
+        })
+        return { total: DownloadLog.length, downloadedIds: DownloadedIds.size, failed: LogFailed(DownloadLog).length, rows }
+    }
+}
+
+async function BridgeRun(cmd) {
+    const tab = BridgeTabId()
+    let lastNote = 0
+    const ctx = {
+        cmd,
+        note: (text, force) => {
+            const now = Date.now()
+            if (!force && now - lastNote < 1500) return
+            lastNote = now
+            BridgeRequest('POST', '/bridge/progress', { body: { id: cmd.id, tab, note: text } })
+        }
+    }
+    _bridgeState.lastCommand = cmd.type
+    let out
+    try {
+        const handler = Object.prototype.hasOwnProperty.call(BRIDGE_HANDLERS, cmd.type) ? BRIDGE_HANDLERS[cmd.type] : null
+        if (!handler) throw new Error('unknown command: ' + cmd.type)
+        out = await handler(cmd.args || {}, ctx)
+        if (out === BRIDGE_RELEASED) return
+        out = { ok: true, payload: BridgeSafeJson(out, BRIDGE_RESULT_CHARS) }
+    } catch (e) {
+        RecordError('bridge:' + cmd.type, e)
+        out = { ok: false, payload: e && e.message ? e.message : String(e) }
+    }
+    await BridgeRequest('POST', '/bridge/result', { body: { id: cmd.id, tab, ...out }, timeout: 60000 })
+}
+
+async function BridgeLoop() {
+    let backoff = 1000
+    let rootsSynced = false
+    for (;;) {
+        try {
+            if (!GetSetting('cliBridge')) { await BridgeSleep(5000); continue }
+            if (!gmGet(BRIDGE_TOKEN_KEY, '')) {
+                _bridgeState.paired = false
+                if (!(await BridgeTryPair())) { await BridgeSleep(10000); continue }
+            }
+            _bridgeState.paired = true
+            if (!rootsSynced) {   // before the first (long) poll, so `status` shows the folders straight away
+                rootsSynced = true
+                BridgeSyncRoots()
+            }
+            const q =
+                '?tab=' + encodeURIComponent(BridgeTabId()) +
+                '&wait=' + BRIDGE_POLL_WAIT_S +
+                '&v=' + encodeURIComponent(ARTLIST_DL_VERSION) +
+                '&visible=' + (unsafeWindow.document.visibilityState === 'visible' ? '1' : '0') +
+                '&url=' + encodeURIComponent(unsafeWindow.location.href.slice(0, 250))
+            const res = await BridgeRequest('GET', '/bridge/poll' + q, { timeout: (BRIDGE_POLL_WAIT_S + 15) * 1000 })
+            if (res.status === 401) { gmSet(BRIDGE_TOKEN_KEY, ''); continue }   // token rotated: pair again
+            if (res.status !== 200) {
+                _bridgeState.lastError = res.status ? 'helper answered HTTP ' + res.status : 'helper not reachable'
+                backoff = Math.min(backoff * 2, 15000)
+                await BridgeSleep(backoff)
+                continue
+            }
+            backoff = 1000
+            _bridgeState.lastPoll = Date.now()
+            _bridgeState.lastError = ''
+            if (res.json && res.json.cmd) await BridgeRun(res.json.cmd)
+        } catch (e) {
+            RecordError('bridge loop', e)
+            _bridgeState.lastError = String((e && e.message) || e)
+            await BridgeSleep(3000)
+        }
+    }
+}
+
+function BridgeStatusText() {
+    if (!GetSetting('cliBridge')) return 'Command line control is off.'
+    if (!_bridgeState.paired) return 'Not paired yet. Run:  python artlist_cli.py pair'
+    if (_bridgeState.lastError) return 'Paired, but: ' + _bridgeState.lastError
+    if (_bridgeState.lastPoll) return 'Connected. Last command: ' + (_bridgeState.lastCommand || 'none yet')
+    return 'Connecting...'
+}
+
+// Top frame only (the script also runs inside artlist.io's iframes), and once.
+if (unsafeWindow.top === unsafeWindow.self && !unsafeWindow.__artlistBridgeStarted) {
+    unsafeWindow.__artlistBridgeStarted = true
+    BridgeLoop().catch(e => RecordError('BridgeLoop crashed', e))
+}
+
 
 async function ShowSaveFilePickerForURL(url, baseFilename, tags, category, kind) {
     if (!url) {
@@ -4765,12 +5456,16 @@ function PickHlsVariant(variants, target) {
 }
 // Download every .ts segment of a variant and concatenate into one Blob.
 async function DownloadHlsAsBlob(variantUrl, onProgress) {
+    // Playlists are text from the network: a segment or variant URL pointing anywhere
+    // but artlist.io (a loopback address, say) is never something to fetch.
+    if (!BridgeHostAllowed(variantUrl)) throw new Error('refusing a stream outside artlist.io')
     const playlist = await FetchTextGM(variantUrl)
     const segUrls = ParseHlsSegments(playlist, variantUrl)
     if (!segUrls.length) throw new Error('no segments in HLS variant playlist')
     const parts = []
     let done = 0
     for (const su of segUrls) {
+        if (!BridgeHostAllowed(su)) throw new Error('refusing a segment outside artlist.io')
         const { blob } = await FetchBlob(su)
         parts.push(blob)
         done++
