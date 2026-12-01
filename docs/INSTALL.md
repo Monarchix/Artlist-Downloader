@@ -18,7 +18,7 @@ File System Access API, which Firefox does not have).
 1. Install **Tampermonkey** from [tampermonkey.net](https://www.tampermonkey.net/).
 2. In Chrome, open `chrome://extensions` → **Tampermonkey** → **Details** and turn on
    **Allow User Scripts** (newer Chrome versions need this for any userscript).
-3. Click **[Install artlist-downloader.user.js](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)**.
+3. Click **[Install artlist-downloader.user.js](https://github.com/Monarchix/Artlist-Downloader/releases/latest/download/artlist-downloader.user.js)**.
    Tampermonkey opens an install page; click **Install**.
 4. Open [artlist.io](https://artlist.io). Download buttons appear next to every track.
 

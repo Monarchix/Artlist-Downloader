@@ -8,6 +8,7 @@
 One click per track, or a whole page at once, straight into your own folders.
 
 [![Latest release](https://img.shields.io/github/v/release/Monarchix/Artlist-Downloader?style=flat-square&color=ffc800&label=release)](https://github.com/Monarchix/Artlist-Downloader/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Monarchix/Artlist-Downloader/total?style=flat-square&color=ff9f0a)](https://github.com/Monarchix/Artlist-Downloader/releases)
 [![Tests](https://img.shields.io/github/actions/workflow/status/Monarchix/Artlist-Downloader/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/Monarchix/Artlist-Downloader/actions/workflows/ci.yml)
 [![License: BSD-3-Clause](https://img.shields.io/github/license/Monarchix/Artlist-Downloader?style=flat-square&color=30d158)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/Monarchix/Artlist-Downloader?style=flat-square&color=ffc800)](https://github.com/Monarchix/Artlist-Downloader/stargazers)
@@ -19,7 +20,7 @@ One click per track, or a whole page at once, straight into your own folders.
 
 <br>
 
-[![Install the script](https://img.shields.io/badge/Install%20the%20script-ffc800?style=for-the-badge&logo=tampermonkey&logoColor=black)](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)
+[![Install the script](https://img.shields.io/badge/Install%20the%20script-ffc800?style=for-the-badge&logo=tampermonkey&logoColor=black)](https://github.com/Monarchix/Artlist-Downloader/releases/latest/download/artlist-downloader.user.js)
 
 [Install guide](docs/INSTALL.md) · [Usage guide](docs/USAGE.md) · [Command line](CLI.md) · [Report a bug](https://github.com/Monarchix/Artlist-Downloader/issues/new/choose)
 
@@ -55,7 +56,7 @@ and saves files straight into the folders you pick, sorted and named for you.
 ## Get started
 
 1. **Install Tampermonkey** in Chrome or Edge from [tampermonkey.net](https://www.tampermonkey.net/).
-2. **Install the script.** Click **[Install the script](https://github.com/Monarchix/Artlist-Downloader/raw/main/artlist-downloader.user.js)**, then **Install** on the page that opens.
+2. **Install the script.** Click **[Install the script](https://github.com/Monarchix/Artlist-Downloader/releases/latest/download/artlist-downloader.user.js)**, then **Install** on the page that opens.
 3. **Pick your folders.** On any Artlist page, click the gear button (bottom right) → **Download folders**.
    → [Install guide](docs/INSTALL.md)
 
