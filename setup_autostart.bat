@@ -21,7 +21,7 @@ if not exist "%VBS%" goto :missing
 if not exist "%WATCHDOG%" goto :missing
 if not exist "%HELPER%" goto :missing
 if not exist "%BROKER%" goto :missing
-echo [1/5] Found launcher, watchdog and helper in %DIR%
+echo [1/5] Found launcher, watchdog and helper in "%DIR%"
 
 :: ---- 2. Register artlist:// protocol handler (current user, no admin) -------
 :: This is the recovery path: if the helper is ever not running, the "Open
@@ -42,7 +42,7 @@ echo [2/5] Registered artlist:// protocol handler
 if exist "%LEGACY%" del /f /q "%LEGACY%" >nul 2>&1
 > "%SHIM%" echo CreateObject("WScript.Shell").Run "wscript.exe ""%VBS%""", 0, False
 if not exist "%SHIM%" goto :startupfail
-echo [3/5] Added to Windows Startup: %SHIM%
+echo [3/5] Added to Windows Startup: "%SHIM%"
 
 :: ---- 4. Watchdog: restart the helper if it ever dies ------------------------
 :: A per-user scheduled task (no admin) that runs the watchdog every minute.
@@ -89,10 +89,10 @@ exit /b 0
 
 :missing
 echo [FAILED] Expected these files next to this script:
-echo            %VBS%
-echo            %WATCHDOG%
-echo            %HELPER%
-echo            %BROKER%
+echo            "%VBS%"
+echo            "%WATCHDOG%"
+echo            "%HELPER%"
+echo            "%BROKER%"
 echo.
 echo Run setup_autostart.bat from the folder it was downloaded into.
 echo.
@@ -108,7 +108,7 @@ exit /b 1
 
 :startupfail
 echo [FAILED] Could not write the startup entry:
-echo            %SHIM%
+echo            "%SHIM%"
 echo.
 echo The helper will not start at login. Check that the Startup folder exists
 echo and is writable, then run this again.

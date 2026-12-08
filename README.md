@@ -85,8 +85,8 @@ command line works. → [Helper setup](docs/INSTALL.md#3-optional-the-helper)
 
 - This tool is for **personal and educational use**. Respect [Artlist's Terms of Service](https://artlist.io/terms)
   and only download content you're entitled to.
-- Nothing is sent anywhere else: the script talks only to artlist.io, and the optional
-  helper listens only on your own PC (`127.0.0.1`).
+- No analytics or telemetry: the script talks to Artlist's servers (and loads a font from
+  Google Fonts), and the optional helper listens only on your own PC (`127.0.0.1`).
 
 ## Credits
 

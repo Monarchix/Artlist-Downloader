@@ -3,7 +3,7 @@
 // @namespace   https://github.com/Monarchix/artlist-downloader
 // @description Download Artlist.io music, SFX, albums, packs, similar songs & stock footage (HLS preview) — with an in-page settings panel, folder routing, genre sorting, resolution picker and bulk download.
 // @author      Monarchix (fork) · original by Mia (https://github.com/xNasuni)
-// @match       *://*.artlist.io/*
+// @match       https://*.artlist.io/*
 // @grant       GM_xmlhttpRequest
 // @grant       GM_setValue
 // @grant       GM_getValue
@@ -17,7 +17,7 @@
 // @connect     fonts.gstatic.com
 // @connect     127.0.0.1
 // @require     https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js#sha256=c9e4a52bac18aee4f3f90d05fbca603f5b0f5bf1ce8c45e60bb4ed3a2cb2ed86
-// @version     1.4.0
+// @version     1.5.0
 // @run-at      document-start
 // @updateURL   https://github.com/Monarchix/artlist-downloader/raw/main/artlist-downloader.user.js
 // @downloadURL https://github.com/Monarchix/artlist-downloader/raw/main/artlist-downloader.user.js
@@ -65,6 +65,7 @@ var LastChangeObserver
 var ActionContainer
 var SongPage
 var LastInterval = -1
+var BannerInterval = -1
 var RequestsInterval = -1
 var RSCInterval = -1
 var DontPoll = false
@@ -80,7 +81,14 @@ var SingleSongData = 'none'
  * the page-type / data-type matching that the download mechanism depends on.
  * ========================================================================== */
 
-const ARTLIST_DL_VERSION = '1.4.0'
+const ARTLIST_DL_VERSION = '1.5.0'
+
+// Taken at document-start, before any page script can wrap it. Closed roots keep
+// page scripts away from the settings switches and the folder paths shown in them.
+const NativeAttachShadow = unsafeWindow.Element.prototype.attachShadow
+function ClosedShadow(host) {
+    return NativeAttachShadow.call(host, { mode: 'closed' })
+}
 
 // ---- Settings -------------------------------------------------------------
 const SETTINGS_KEY = 'artlist-dl-settings'
@@ -138,6 +146,7 @@ function GetSetting(key) {
     return SETTINGS[key] !== undefined ? SETTINGS[key] : DEFAULT_SETTINGS[key]
 }
 function SetSetting(key, value) {
+    SETTINGS = LoadSettings() // another tab may have changed other settings
     SETTINGS[key] = value
     gmSet(SETTINGS_KEY, JSON.stringify(SETTINGS))
     return value
@@ -271,10 +280,11 @@ function BuildDebugReport() {
         helper: safe(() => ({
             available: HelperAvailable,
             origin: HELPER_ORIGIN,
-            paths: {
-                music: GetSetting('folderPath.music') || null,
-                sfx: GetSetting('folderPath.sfx') || null,
-                footage: GetSetting('folderPath.footage') || null
+            // Only whether each is set: a path carries the Windows user name.
+            pathsSet: {
+                music: HasFolderPath('music'),
+                sfx: HasFolderPath('sfx'),
+                footage: HasFolderPath('footage')
             }
         })),
         recentFootageHls: safe(() => {
@@ -335,10 +345,20 @@ function BuildDebugReport() {
             }
         }),
         requests: RequestLog,
-        captures: Captures,
-        unprocessed: UnprocessedPayloads,
+        // Raw response bodies can hold account data: only with verbose logging on.
+        captures: GetSetting('debug') ? Captures : 'turn on verbose debug logging to include',
+        unprocessed: GetSetting('debug') ? UnprocessedPayloads : UnprocessedPayloads.length,
         errors: ErrorLog.slice(-20)
     }
+}
+
+// For anything meant to be pasted into a public bug report: drop URL query strings
+// (they can carry signed tokens) and local drive paths.
+function ReportText(value) {
+    return JSON.stringify(value, (key, v) =>
+        typeof v !== 'string' ? v : v
+            .replace(/(https?:\/\/[^\s"'?#]+)\?[^\s"']*/g, '$1?...')
+            .replace(/\b[A-Za-z]:[\\/][^"'\n]*/g, '<local path>'), 2)
 }
 
 function LogDebug() {
@@ -433,6 +453,7 @@ function IsDownloaded(id) {
 }
 function MarkDownloaded(id, name, artist, album) {
     if (!id || !GetSetting('markDownloaded')) return
+    DownloadedIds = LoadDownloaded() // keep what other tabs added
     if (DownloadedIds.has(id)) return
     DownloadedIds.set(id, {
         name: name || '',
@@ -534,6 +555,12 @@ function LoadLog() {
 }
 let DownloadLog = LoadLog()
 
+// Pick up what other tabs recorded since this page loaded.
+function RefreshHistory() {
+    DownloadedIds = LoadDownloaded()
+    DownloadLog = LoadLog()
+}
+
 function RecordDownload(entry) {
     try {
         // Re-read first: GM storage is shared by every open Artlist tab, and
@@ -592,7 +619,13 @@ function DownloadedTitle(id) {
 
 function ApplyDownloadedStyle(button) {
     if (!button) return
-    button.style.color = DownloadedButtonColor
+    // On Artlist's own yellow "Download" pill, yellow text would vanish.
+    let onLightFill = false
+    try {
+        const [r, g, b, a = 1] = unsafeWindow.getComputedStyle(button).backgroundColor.match(/[\d.]+/g).map(Number)
+        onLightFill = a > 0.5 && 0.299 * r + 0.587 * g + 0.114 * b > 150
+    } catch (e) {}
+    button.style.color = onLightFill ? '#111' : DownloadedButtonColor
     button.style.borderColor = DownloadedButtonColor
     button.style.filter = ''
     button.setAttribute('data-artlist-dl-done', '1')
@@ -658,6 +691,7 @@ function BuildTags(d, trackNum) {
 // ---- Networking / file helpers --------------------------------------------
 function FetchBlob(url) {
     return new Promise((resolve, reject) => {
+        if (!BridgeHostAllowed(url)) return reject(new Error('not an Artlist file address'))
         if (typeof GM_xmlhttpRequest !== 'undefined') {
             GM_xmlhttpRequest({
                 method: 'GET',
@@ -719,7 +753,8 @@ function ExtFromContentType(contentType, url) {
     try {
         const path = new URL(url).pathname
         const m = path.match(/\.([a-z0-9]{2,4})(?:$|\?)/i)
-        if (m) return m[1].toLowerCase()
+        // The address comes from page data, so never take e.g. .exe or .bat from it.
+        if (m && /^(mp3|wav|aac|flac|m4a|ogg|opus|aif|aiff|webm)$/i.test(m[1])) return m[1].toLowerCase()
     } catch (e) {}
     return 'aac'
 }
@@ -734,8 +769,9 @@ function SanitizeFilename(name) {
     return String(name)
         .replace(/[\\/:*?"<>|]/g, '-')
         .replace(/\s+/g, ' ')
+        .replace(/^[.\s]+/, '')
+        .slice(0, 190)
         .trim()
-        .slice(0, 200)
 }
 
 // ---- Category / genre extraction ------------------------------------------
@@ -769,6 +805,7 @@ const GENRE_FIELDS = [
     'genre',
     'categories',
     'category',
+    'grandChildCategories', // sound effect lists
     'musicStyles',
     'musicStyle',
     'styles',
@@ -810,9 +847,8 @@ function SanitizeFolderName(name) {
     return String(name)
         .replace(/[\\/:*?"<>|]/g, '-')
         .replace(/\s+/g, ' ')
-        .replace(/^\.+|\.+$/g, '')
-        .trim()
         .slice(0, 80)
+        .replace(/^[.\s]+|[.\s]+$/g, '')
 }
 function GetCategory(audioData, rowElement) {
     if (!GetSetting('categorize')) return []
@@ -1111,7 +1147,7 @@ function BuildVorbisComment(tags) {
 
 // Fetch cover art via GM_xmlhttpRequest to bypass CORS
 async function FetchCoverArt(url) {
-    if (!url) return null
+    if (!url || !BridgeHostAllowed(url)) return null
     return new Promise(resolve => {
         try {
             if (typeof GM_xmlhttpRequest !== 'undefined') {
@@ -1293,6 +1329,7 @@ async function SyncOutputFolder(kind) {
     } catch (e) { return 0 }
     const ids = await ScanFolderForIds(handle)
     let newCount = 0
+    DownloadedIds = LoadDownloaded()
     for (const id of ids) {
         if (!DownloadedIds.has(id)) {
             DownloadedIds.set(id, { ts: new Date().toISOString(), source: 'folder-scan' })
@@ -1329,6 +1366,7 @@ function ReapplyDownloadedStyles() {
                 ApplyDownloadedStyle(btn)
                 // If we matched by name and have an id, persist it now
                 if (key && ScannedFiles.has(key) && id && !IsDownloaded(id)) {
+                    DownloadedIds = LoadDownloaded()
                     DownloadedIds.set(id, { ts: new Date().toISOString(), source: 'name-match' })
                     _saveDownloaded()
                 }
@@ -1409,7 +1447,7 @@ function OpenFolderViaHelper(kind, categorySegments) {
 let HelperAvailable = false // set by the page-load ping in the lifecycle IIFE below
 
 function BuildFileUrl(fullPath) {
-    if (!fullPath) return null
+    if (!fullPath || /^[\\/]{2}/.test(fullPath)) return null // no \\server\share
     const norm = fullPath.replace(/\\/g, '/')
     const encoded = norm.split('/').map(encodeURIComponent).join('/')
     const withDriveColon = encoded.replace(/^([A-Za-z])%3A/, '$1:') // keep "C:" readable
@@ -1440,7 +1478,7 @@ function OpenFolderInFileTab(kind, categorySegments) {
         try {
             GM_openInTab(url, { active: true, insert: true, setParent: true })
         } catch (e) {
-            RecordError('OpenFolderInFileTab', e, { url })
+            RecordError('OpenFolderInFileTab', e)
             finish(false)
             return
         }
@@ -1560,7 +1598,7 @@ function ShowSavedToast(displayPath, rootHandle, categorySegments, kind) {
 
     const host = document.createElement('div')
     host.id = 'artlist-dl-saved-toast'
-    const shadow = host.attachShadow({ mode: 'open' })
+    const shadow = ClosedShadow(host)
     document.body.appendChild(host)
 
     const styleEl = document.createElement('style')
@@ -1818,8 +1856,8 @@ function ShowSavedToast(displayPath, rootHandle, categorySegments, kind) {
 
 // ---- Saving (shared by single + bulk) -------------------------------------
 async function SaveBlob(blob, filename, types) {
-    try {
-        if (unsafeWindow.showSaveFilePicker) {
+    if (unsafeWindow.showSaveFilePicker) {
+        try {
             const handle = await unsafeWindow.showSaveFilePicker({
                 suggestedName: filename,
                 types: types
@@ -1827,21 +1865,23 @@ async function SaveBlob(blob, filename, types) {
             const writable = await handle.createWritable()
             await writable.write(blob)
             await writable.close()
-        } else {
-            const blobURL = URL.createObjectURL(blob)
-            const a = document.createElement('a')
-            a.href = blobURL
-            a.download = filename
-            document.body.appendChild(a)
-            a.click()
-            document.body.removeChild(a)
-            URL.revokeObjectURL(blobURL)
+            return true
+        } catch (e) {
+            if (e && e.name === 'AbortError') return false // user cancelled the picker
+            // Chrome only opens the picker within a few seconds of a click; after a
+            // slow download it refuses, so hand the file to the browser instead.
+            if (!e || e.name !== 'SecurityError') throw e
         }
-        return true
-    } catch (e) {
-        if (e && e.name === 'AbortError') return false // user cancelled the picker
-        throw e
     }
+    const blobURL = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = blobURL
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(blobURL), 60000)
+    return true
 }
 
 // ---- Concurrency-limited download pool (kept as low-level primitive) --------
@@ -1963,7 +2003,7 @@ function CreateProgressOverlay(queue) {
     const usePerTrack = GetSetting('showPerTrackProgress')
     const host = document.createElement('div')
     host.setAttribute('data-artlist-dl', 'progress')
-    const shadow = host.attachShadow({ mode: 'open' })
+    const shadow = ClosedShadow(host)
 
     const style = document.createElement('style')
     style.textContent = `
@@ -2147,11 +2187,24 @@ async function DownloadMany(items, zipName, kind) {
     // Decide output mode up front (permission request stays inside click gesture).
     const rootHandle = GetOutputHandle(kind)
     const folderMode = rootHandle ? await EnsureFolderPermission(rootHandle) : false
+    // No usable Chrome folder: save one by one into the typed path, if the helper can.
+    const helperMode = !folderMode && (await HelperCanSave(kind))
 
     const concurrency = Clamp(GetSetting('concurrency'), 1, 8)
     const retryCount = Clamp(GetSetting('retryCount') || 0, 0, 5)
-    const zip = folderMode ? null : new JSZip()
+    const zip = folderMode || helperMode ? null : new JSZip()
     const usedNames = new Set()
+    // Picked once per item, so a retried item keeps its name.
+    const diskName = (item, ext) => {
+        if (item._saveName) return item._saveName
+        const folder = (item.category || []).join('/') + '/'
+        const base = SanitizeFilename(item.baseName || 'audio')
+        let name = base + '.' + ext
+        let n = 2
+        while (usedNames.has((folder + name).toLowerCase())) name = base + ' (' + n++ + ').' + ext
+        usedNames.add((folder + name).toLowerCase())
+        return (item._saveName = name)
+    }
     const zipOkRows = [] // log rows held back until the zip is really saved
     let zipClosed = false
 
@@ -2183,9 +2236,13 @@ async function DownloadMany(items, zipName, kind) {
             let savedName, savedFolder
             if (folderMode) {
                 const dir = await GetCategoryDir(rootHandle, item.category)
-                savedName = SanitizeFilename(item.baseName || 'audio') + '.' + ext
+                savedName = diskName(item, ext)
                 savedFolder = (item.category || []).join('/')
                 await WriteFileToDir(dir, savedName, tagged)
+            } else if (helperMode) {
+                savedName = diskName(item, ext)
+                savedFolder = (item.category || []).join('/')
+                await BridgeSave(kind, item.category, savedName, tagged)
             } else {
                 const prefix =
                     item.category && item.category.length
@@ -2200,16 +2257,18 @@ async function DownloadMany(items, zipName, kind) {
                 savedName = name
                 savedFolder = zipName
             }
-            if (item.tags && item.tags.id) MarkDownloaded(item.tags.id, item.tags.title, item.tags.artist, item.tags.album)
             const okRow = {
                 ...EntryFromTags(item.tags, item.hls ? 'footage' : kind, savedName, savedFolder),
                 status: 'ok'
             }
-            if (folderMode) RecordDownload(okRow)
+            const mark = () => {
+                if (item.tags && item.tags.id) MarkDownloaded(item.tags.id, item.tags.title, item.tags.artist, item.tags.album)
+            }
+            if (folderMode || helperMode) { mark(); RecordDownload(okRow) }
             // Zip mode: a file only counts as saved once the zip is. And a retry
             // that finishes after the zip has been written is not in it, so it must
             // not clear that item's failed row either.
-            else if (!zipClosed) zipOkRows.push(okRow)
+            else if (!zipClosed) zipOkRows.push({ row: okRow, mark })
         })
 
         // Items that ran out of retries. A later successful retry (the overlay's
@@ -2248,17 +2307,18 @@ async function DownloadMany(items, zipName, kind) {
             return
         }
 
-        if (folderMode) {
+        if (folderMode || helperMode) {
             // Detect the common subfolder: if ALL items share the same category
             // (always true for packs, never true for mixed-genre downloads).
             const firstCat = items[0] && items[0].category
             const commonCat = (firstCat && firstCat.length &&
                 items.every(it => JSON.stringify(it.category) === JSON.stringify(firstCat)))
                 ? firstCat : []
-            const toastPath = rootHandle.name + (commonCat.length ? '/' + commonCat.join('/') : '')
+            const rootName = folderMode ? rootHandle.name : BuildFullPath(kind, [])
+            const toastPath = rootName + (commonCat.length ? '/' + commonCat.join('/') : '')
             overlay.done(`Saved ${c.done} files to ${toastPath}/`)
             Notify(`Saved ${c.done} files to "${toastPath}"`, 'Artlist DL')
-            ShowSavedToast(toastPath, rootHandle, commonCat, kind)
+            ShowSavedToast(toastPath, folderMode ? rootHandle : null, commonCat, kind)
             return
         }
 
@@ -2271,7 +2331,7 @@ async function DownloadMany(items, zipName, kind) {
             { description: 'ZIP File', accept: { 'application/zip': ['.zip'] } }
         ])
         if (saved) {
-            for (const row of zipOkRows) RecordDownload(row)
+            for (const { row, mark } of zipOkRows) { mark(); RecordDownload(row) }
             overlay.done(`Saved ${c.done} files${c.failed ? ', ' + c.failed + ' failed' : ''}`)
             Notify(`Saved ${c.done} files as ${zipName}`, 'Artlist DL')
             ShowSavedToast(zipName, null, [])
@@ -2727,7 +2787,9 @@ function EnsureDownloadAllButton() {
                     pagetype === SFXP_PAGETYPE && GetPackTitle()
                         ? SanitizeFilename(GetPackTitle()) + '.zip'
                         : SanitizeFilename(`Artlist ${pagetype} ${stamp}`) + '.zip'
-                DownloadMany(items, zipName, kind)
+                btn.disabled = true // a second click would start the same batch again
+                await DownloadMany(items, zipName, kind)
+                btn.disabled = false
             } catch (e) {
                 btn.disabled = false
                 btn.style.opacity = ''
@@ -2963,7 +3025,10 @@ function adlSection(title) {
 function adlToggle(label, key, onChange) {
     const input = adlEl('input', { type: 'checkbox' })
     input.checked = !!GetSetting(key)
-    input.addEventListener('change', () => {
+    const grantsPower = BRIDGE_DENIED_SETTINGS.indexOf(key) !== -1
+    input.addEventListener('click', e => { if (grantsPower && !e.isTrusted) e.preventDefault() })
+    input.addEventListener('change', e => {
+        if (grantsPower && !e.isTrusted) return
         SetSetting(key, input.checked)
         if (onChange) {
             try {
@@ -3102,6 +3167,7 @@ function adlFolderRow(kind) {
 
 // ---- History export helpers -----------------------------------------------
 function ExportHistoryCSV() {
+    RefreshHistory()
     // BOM so Excel reads the UTF-8 titles (accents, dashes) correctly.
     const csv = '﻿' + LogToCsv(DownloadLog, DownloadedIds)
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
@@ -3112,11 +3178,13 @@ function ExportHistoryCSV() {
     URL.revokeObjectURL(url)
 }
 function ExportHistoryM3U() {
+    RefreshHistory()
     const lines = ['#EXTM3U', '#EXTENC:UTF-8']
     for (const [id, meta] of DownloadedIds) {
         const m = meta || {}
-        lines.push(`#EXTINF:-1,${m.artist || 'Unknown'} - ${m.name || id}`)
-        lines.push(`# album: ${m.album || ''} | downloaded: ${m.ts || ''} | id: ${id}`)
+        const oneLine = v => String(v).replace(/[\r\n]+/g, ' ')
+        lines.push(oneLine(`#EXTINF:-1,${m.artist || 'Unknown'} - ${m.name || id}`))
+        lines.push(oneLine(`# album: ${m.album || ''} | downloaded: ${m.ts || ''} | id: ${id}`))
         lines.push('')
     }
     const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl' })
@@ -3320,6 +3388,7 @@ function adlBuildBody(body) {
     const retryAllBtn = adlEl('button', { class: 'adl-btn adl-btn-accent', text: 'Retry failed' })
 
     const renderHistory = () => {
+        RefreshHistory()
         const failed = LogFailed(DownloadLog)
         const n = DownloadedIds.size
         histCount.textContent =
@@ -3373,7 +3442,10 @@ function adlBuildBody(body) {
     // Those rows keep their own Retry button, where each click is its own gesture.
     retryAllBtn.addEventListener('click', async () => {
         const failed = LogFailed(DownloadLog).filter(e => e.retry)
-        const todo = failed.filter(e => GetOutputHandle(e.kind))
+        const todo = []
+        for (const e of failed) {
+            if (GetOutputHandle(e.kind) || await HelperCanSave(e.kind).catch(() => false)) todo.push(e)
+        }
         if (!todo.length) {
             Notify('Set a download folder for these items to retry them together, or use each row\'s Retry button', 'Artlist DL')
             return
@@ -3510,7 +3582,7 @@ function adlBuildBody(body) {
                 class: 'adl-btn',
                 text: 'Copy debug report',
                 onClick: () => {
-                    CopyToClipboard(JSON.stringify(BuildDebugReport(), null, 2))
+                    CopyToClipboard(ReportText(BuildDebugReport()))
                     Notify('Debug report copied to clipboard', 'Artlist DL')
                 }
             }),
@@ -3518,7 +3590,7 @@ function adlBuildBody(body) {
                 class: 'adl-btn',
                 text: 'Copy error log',
                 onClick: () => {
-                    CopyToClipboard(JSON.stringify(ErrorLog, null, 2))
+                    CopyToClipboard(ReportText(ErrorLog))
                     Notify('Error log copied to clipboard', 'Artlist DL')
                 }
             })
@@ -3534,7 +3606,7 @@ function EnsureSettingsUI() {
     if (!document.body) return null
     try {
         const host = adlEl('div', { id: 'artlist-dl-ui' })
-        const shadow = host.attachShadow({ mode: 'open' })
+        const shadow = ClosedShadow(host)
         document.body.appendChild(host)
 
         shadow.appendChild(adlEl('style', { text: ADL_CSS }))
@@ -3573,7 +3645,7 @@ function EnsureSettingsUI() {
             adlEl('div', { class: 'adl-footer' }, [
                 adlEl('a', {
                     class: 'adl-link',
-                    href: 'https://github.com/xNasuni/artlist-downloader',
+                    href: 'https://github.com/Monarchix/Artlist-Downloader/issues',
                     target: '_blank',
                     text: 'GitHub · report an issue'
                 })
@@ -3598,6 +3670,7 @@ function OpenSettingsDrawer() {
     const ui = EnsureSettingsUI()
     if (!ui) return
     try {
+        SETTINGS = LoadSettings()
         adlBuildBody(ui.bodyWrap) // rebuild fresh from current settings
         ui.host.classList.add('adl-open')
         if (!ui._fontDone) {
@@ -3648,6 +3721,8 @@ try {
         // Page scripts can reach this handle, so it may not touch the switches that
         // grant the command line its powers, nor where files are written.
         set(key, value) {
+            // A non-string key (e.g. ['cliEval']) would slip past the checks below.
+            if (typeof key !== 'string') throw new Error('setting name must be a string')
             if (BRIDGE_DENIED_SETTINGS.indexOf(key) !== -1 || String(key).indexOf('folderPath.') === 0) {
                 throw new Error(key + ' can only be changed in the script settings panel')
             }
@@ -3701,9 +3776,6 @@ try {
         },
         pickFolder(kind) {
             return PickOutputFolder(kind || 'music')
-        },
-        clearFolder(kind) {
-            return ClearOutputFolder(kind)
         },
         // returns the first captured track object — paste it back to refine
         // genre detection (see GENRE_FIELDS)
@@ -4137,7 +4209,9 @@ function BridgeSafeJson(value, maxChars) {
 // the whole thing off; `cliEval` (arbitrary JavaScript) is a separate switch that
 // only the settings panel can flip, never the command line itself.
 const BRIDGE_TOKEN_KEY = 'artlist-dl-bridge-token'
-const BRIDGE_POLL_WAIT_S = 20
+// Keep this short: requests to the helper were seen to run one at a time, so a
+// long poll made pings, saves and "open folder" wait behind it for 20s or more.
+const BRIDGE_POLL_WAIT_S = 1
 const BRIDGE_DENIED_SETTINGS = ['cliBridge', 'cliEval']
 const BRIDGE_MAX_ITEMS = 50
 const BRIDGE_RESULT_CHARS = 1000000
@@ -4300,6 +4374,27 @@ async function BridgeSave(kind, category, filename, blob) {
     return res.json
 }
 
+// True when the helper is up, paired, and has an existing folder to write into.
+async function HelperCanSave(kind) {
+    if (!HasFolderPath(kind)) return false
+    const res = await BridgeSyncRoots()
+    return res.status === 200 && !!(res.json && res.json.roots && res.json.roots[kind])
+}
+
+// For button clicks when Chrome holds no writable folder for this kind: the
+// helper saves into the typed path, so no Save window gets in the way. Resolves
+// false (the caller then shows the Save window) with no path set or no helper.
+async function SaveViaHelper(kind, category, filename, blob) {
+    if (!HasFolderPath(kind)) return false
+    try {
+        await BridgeSave(kind, category, filename, blob)
+        return true
+    } catch (e) {
+        RecordError('SaveViaHelper', e, { filename })
+        return false
+    }
+}
+
 function BridgeLogOk(tags, kind, filename, category) {
     if (tags && tags.id) MarkDownloaded(tags.id, tags.title, tags.artist, tags.album)
     RecordDownload({ ...EntryFromTags(tags, kind, filename, (category || []).join('/')), status: 'ok' })
@@ -4408,6 +4503,7 @@ async function BridgeDownload(args, ctx) {
 
 // Retry whatever the log says failed, straight to disk (no save dialog to fight).
 async function BridgeRetryFailed(args, ctx) {
+    RefreshHistory()
     const failed = LogFailed(DownloadLog).filter(e => e.retry)
     const results = []
     for (let i = 0; i < failed.length; i++) {
@@ -4487,6 +4583,7 @@ const BRIDGE_HANDLERS = {
         return { key: args.key, value: GetSetting(args.key) }
     },
     history: async args => {
+        RefreshHistory()
         const limit = BridgeInt(args.limit, 20, 1, 200)
         let rows = args.failed ? LogFailed(DownloadLog) : DownloadLog
         rows = rows.slice(-limit).reverse().map(e => {
@@ -4535,7 +4632,7 @@ async function BridgeLoop() {
                 if (!(await BridgeTryPair())) { await BridgeSleep(10000); continue }
             }
             _bridgeState.paired = true
-            if (!rootsSynced) {   // before the first (long) poll, so `status` shows the folders straight away
+            if (!rootsSynced) {   // before the first poll, so `status` shows the folders straight away
                 rootsSynced = true
                 BridgeSyncRoots()
             }
@@ -4604,11 +4701,13 @@ async function ShowSaveFilePickerForURL(url, baseFilename, tags, category, kind)
 
         let savedPath = null
         let savedInFolder = false
+        let wroteToHandle = false
         if (folderReady) {
             try {
                 const dir = await GetCategoryDir(rootHandle, category)
                 await WriteFileToDir(dir, filename, data)
                 savedInFolder = true
+                wroteToHandle = true
                 savedPath =
                     (category && category.length ? category.join('/') + '/' : '') +
                     filename
@@ -4616,6 +4715,13 @@ async function ShowSaveFilePickerForURL(url, baseFilename, tags, category, kind)
                 RecordError('writeToFolder', e, { filename })
                 // fall through to the Save dialog below
             }
+        }
+
+        if (savedPath == null && (await SaveViaHelper(kind, category, filename, data))) {
+            savedInFolder = true
+            savedPath =
+                (category && category.length ? category.join('/') + '/' : '') +
+                filename
         }
 
         if (savedPath == null) {
@@ -4634,10 +4740,10 @@ async function ShowSaveFilePickerForURL(url, baseFilename, tags, category, kind)
         })
         Notify('Saved: ' + savedPath, 'Artlist DL')
         // "Open folder" toast
-        const toastPath = folderReady && rootHandle
+        const toastPath = wroteToHandle
             ? rootHandle.name + (category && category.length ? '/' + category.join('/') : '')
             : savedPath
-        ShowSavedToast(toastPath, folderReady ? rootHandle : null, category || [], kind)
+        ShowSavedToast(toastPath, wroteToHandle ? rootHandle : null, category || [], kind)
     } catch (e) {
         RecordError('ShowSaveFilePickerForURL', e, { url, baseFilename })
         RecordDownload({
@@ -5133,6 +5239,19 @@ function GetTBodyEdgeCase() {
     return TBody
 }
 
+// The song shown at the top of the "versions and stems" window. The stems data
+// itself only lists the stems, so this is what says which song they belong to.
+function StemsModalSong() {
+    const header = unsafeWindow.document.querySelector('[data-testid=versions-and-stems-modal-header]')
+    const name = header && header.querySelector('[data-testid=audio-name]')
+    if (!name) return null
+    const artists = [...header.querySelectorAll('[data-testid=artist-name]')]
+        .flatMap(e => e.innerText.split(','))
+        .map(a => a.trim())
+        .filter(Boolean)
+    return { title: name.innerText.trim(), artists }
+}
+
 function GetAudioRowData(AudioRow, Pagetype) {
     var Data = {
         AudioTitle: 'none',
@@ -5173,23 +5292,14 @@ function GetAudioRowData(AudioRow, Pagetype) {
         AudioRow.parentNode.getAttribute('data-testid') != 'ComposableAudioList'
     ) {
         // most likely a song stem, so default to audio row
-        const StemContainer = AudioRow.parentNode.parentNode
-        const Title = StemContainer.querySelector(
-            'span[data-testid=stems-player-song-name]'
-        )
-        const Artists = StemContainer.querySelectorAll(
-            'span[data-testid=stems-player-song-artist]'
-        )
+        const song = StemsModalSong()
+        const stemName = AudioRow.querySelector('span[data-testid=stems-player-stem-name]').innerText
 
         Data.Pagetype = SONG_STEMS_PAGETYPE
-        Data.AudioTitle = `${AudioRow.querySelector('span[data-testid=stems-player-stem-name]').innerText} of ${Title.innerText}`
-        Data.RawTitle = AudioRow.querySelector(
-            'span[data-testid=stems-player-stem-name]'
-        ).innerText
-
-        for (const Artist of Artists) {
-            Data.Artists.push(Artist.innerText)
-        }
+        Data.SongTitle = song ? song.title : ''
+        Data.AudioTitle = `${stemName} of ${Data.SongTitle}`
+        Data.RawTitle = stemName
+        Data.Artists = song ? song.artists.slice() : []
 
         DataAndActions = AudioRow
     }
@@ -5211,12 +5321,14 @@ function GetAudioRowData(AudioRow, Pagetype) {
         return Data
     }
 
-    const AudioTitle = AlbumsAndArtists.querySelector(
-        'a.truncate[data-testid=Link]'
-    )
-    const Artists = AlbumsAndArtists.querySelectorAll(
-        'a.truncate.text-gray-200[data-testid=Link]'
-    )
+    // Second selector in each: Artlist's newer rows (SFX lists) without the old classes.
+    const AudioTitle =
+        AlbumsAndArtists.querySelector('a.truncate[data-testid=Link]') ||
+        AlbumsAndArtists.querySelector('[data-testid=audio-name] a[data-testid=Link]')
+    let Artists = AlbumsAndArtists.querySelectorAll('a.truncate.text-gray-200[data-testid=Link]')
+    if (!Artists.length) {
+        Artists = AlbumsAndArtists.querySelectorAll('[data-testid=artist-name] a[data-testid=Link]')
+    }
 
     if (AudioTitle) {
         Data.AudioTitle = AudioTitle.childNodes[0].textContent.trim()
@@ -5337,11 +5449,11 @@ function NormalizeClipData(clip) {
     if (!clip) return null
     return {
         clipId:        clip.id != null ? clip.id : (clip.clipId != null ? clip.clipId : null),
-        clipName:      clip.clipName || clip.title || clip.name || '',
-        contributor:   clip.filmMakerDisplayName ||
+        clipName:      clip.clipName || clip.taggedName || clip.title || clip.name || '',
+        contributor:   clip.filmMakerDisplayName || clip.filmMakerName ||
                        (clip.contributor && (clip.contributor.name || clip.contributor)) ||
                        clip.artistName || clip.creatorName || '',
-        contributorId: clip.filmMakerId || (clip.contributor && clip.contributor.id) || clip.artistId || null,
+        contributorId: clip.filmMakerId || clip.filmMakerID || (clip.contributor && clip.contributor.id) || clip.artistId || null,
         storyId:       clip.storyId != null ? clip.storyId : null,
         storyName:     clip.storyName || '',
         hlsUrl:        clip.clipPath || clip.hlsUrl || clip.previewVideoUrl || '',
@@ -5382,6 +5494,7 @@ function MakeFootageFilename(norm, resolutionLabel) {
 // CSP-safe text fetch (sends Referer so artifacts host doesn't reject hotlinks).
 function FetchTextGM(url) {
     return new Promise((resolve, reject) => {
+        if (!BridgeHostAllowed(url)) return reject(new Error('not an Artlist file address'))
         if (typeof GM_xmlhttpRequest === 'undefined') {
             fetch(url).then(r => r.text()).then(resolve).catch(reject)
             return
@@ -5489,14 +5602,19 @@ async function SaveFootageVideo(blob, baseName, tags, category) {
     const filename = SanitizeFilename(baseName) + '.' + ext
     const rootHandle = GetOutputHandle('footage')
     let savedPath = null
+    let wroteToHandle = false
     if (rootHandle && (await EnsureFolderPermission(rootHandle))) {
         try {
             const dir = await GetCategoryDir(rootHandle, category || [])
             await WriteFileToDir(dir, filename, blob)
+            wroteToHandle = true
             savedPath = (category && category.length ? category.join('/') + '/' : '') + filename
         } catch (e) {
             RecordError('SaveFootageVideo.folder', e, { filename })
         }
+    }
+    if (savedPath == null && (await SaveViaHelper('footage', category, filename, blob))) {
+        savedPath = (category && category.length ? category.join('/') + '/' : '') + filename
     }
     if (savedPath == null) {
         const ok = await SaveBlob(blob, filename, [
@@ -5511,10 +5629,10 @@ async function SaveFootageVideo(blob, baseName, tags, category) {
         status: 'ok'
     })
     // "Open folder" toast
-    const _toastPath = rootHandle
+    const _toastPath = wroteToHandle
         ? rootHandle.name + (category && category.length ? '/' + category.join('/') : '')
         : savedPath
-    ShowSavedToast(_toastPath, rootHandle || null, category || [], 'footage')
+    ShowSavedToast(_toastPath, wroteToHandle ? rootHandle : null, category || [], 'footage')
     return savedPath
 }
 
@@ -5621,7 +5739,7 @@ function ShowResolutionPicker(norm, variants) {
 
         const host = document.createElement('div')
         host.id = 'artlist-dl-respicker'
-        const shadow = host.attachShadow({ mode: 'open' })
+        const shadow = ClosedShadow(host)
         document.body.appendChild(host)
         _resPickerHost = host
 
@@ -5767,6 +5885,12 @@ function IsAudioRowButton(btn) {
         '[data-testid="audio-row-slot"],[data-testid="ComposableAudioList"],[data-testid=AudioRow]'
     ))
 }
+// The big "Download" button on a clip page belongs to the clip in the address
+// bar; searching around it would find a link to a different, related clip.
+function IsMainClipButton(btn, pt) {
+    return pt === FOOTAGE_CLIP_PAGETYPE &&
+        (btn.textContent || '').trim().toLowerCase() === 'download'
+}
 // Resolve the footage clip id for a download button: climb ancestors for the clip
 // link, else (grid hover overlay) the clip link directly beneath the button. Audio
 // rows are excluded up front, so the climb can't grab a sibling footage link.
@@ -5850,7 +5974,11 @@ function ResolveFootageClip(btn, clipId) {
         let el = btn
         for (let i = 0; i < 12 && el; i++) {
             const link = el.querySelector && el.querySelector('a[href*="/stock-footage/clip/"]')
-            if (link) { name = ClipNameFromHref(link.getAttribute('href')); break }
+            if (link) {
+                const href = link.getAttribute('href')
+                if (ClipIdFromHref(href) === String(id)) name = ClipNameFromHref(href)
+                break
+            }
             el = el.parentElement
         }
     }
@@ -5881,9 +6009,8 @@ function InstallFootageDelegation() {
             // "Related SFX/Music" rows are audio — handled by their own listener.
             if (IsAudioRowButton(btn)) return
 
-            const clipId = FindClipIdForButton(btn)
-            const isBanner = pt === FOOTAGE_CLIP_PAGETYPE &&
-                (btn.textContent || '').trim().toLowerCase() === 'download'
+            const isBanner = IsMainClipButton(btn, pt)
+            const clipId = isBanner ? ClipIdFromUrl() : FindClipIdForButton(btn)
             // Only handle real footage controls: a strip/grid card (has a clip id)
             // or the labelled main "Download" pill. Everything else (related-SFX
             // icons, music player) is left to its own handler.
@@ -5925,11 +6052,7 @@ function ProcessFootageButtons() {
     for (const btn of unsafeWindow.document.querySelectorAll("button[aria-label*='download' i]")) {
         if (btn.getAttribute('data-artlist-footage') === '1') continue
         if (IsAudioRowButton(btn)) continue // related SFX/music — not footage
-        let id = FindClipIdForButton(btn)
-        if (!id && pt === FOOTAGE_CLIP_PAGETYPE &&
-            (btn.textContent || '').trim().toLowerCase() === 'download') {
-            id = ClipIdFromUrl()
-        }
+        const id = IsMainClipButton(btn, pt) ? ClipIdFromUrl() : FindClipIdForButton(btn)
         if (!id) continue
         btn.setAttribute('data-artlist-footage', '1')
         const fid = 'f.' + id
@@ -6004,6 +6127,21 @@ function ProcessClipPageRelatedButtons() {
     }
 }
 
+// Dims the button while its file is on the way and ignores clicks meanwhile,
+// so an impatient second click does not download the same file twice.
+function RunBusy(button, task) {
+    if (button.dataset.artlistDlBusy) return
+    button.dataset.artlistDlBusy = '1'
+    button.style.opacity = '0.35'
+    button.style.cursor = 'progress'
+    const done = () => {
+        delete button.dataset.artlistDlBusy
+        button.style.opacity = ''
+        button.style.cursor = ''
+    }
+    task().then(done, e => { done(); RecordError('RunBusy', e) })
+}
+
 function WriteAudio(RowData, AudioData) {
     const Pagetype = RowData.Pagetype
     // On a footage CLIP page the rows are "Related SFX/Music" (assetTypeId 2 = SFX,
@@ -6053,11 +6191,10 @@ function WriteAudio(RowData, AudioData) {
                 event.preventDefault()
                 return
             }
-            ShowSaveFilePickerForURL(Url, FileName, Tags, Category, Kind).then(
-                () => {
-                    if (IsDownloaded(Tags && Tags.id))
-                        ApplyDownloadedStyle(RowData.Button)
-                }
+            RunBusy(RowData.Button, () =>
+                ShowSaveFilePickerForURL(Url, FileName, Tags, Category, Kind).then(() => {
+                    if (IsDownloaded(Tags && Tags.id)) ApplyDownloadedStyle(RowData.Button)
+                })
             )
         },
         true
@@ -6103,11 +6240,10 @@ function WriteBanner(BannerData, AudioData) {
                 event.preventDefault()
                 return
             }
-            ShowSaveFilePickerForURL(Url, FileName, Tags, Category, Kind).then(
-                () => {
-                    if (IsDownloaded(Tags && Tags.id))
-                        ApplyDownloadedStyle(BannerData.Button)
-                }
+            RunBusy(BannerData.Button, () =>
+                ShowSaveFilePickerForURL(Url, FileName, Tags, Category, Kind).then(() => {
+                    if (IsDownloaded(Tags && Tags.id)) ApplyDownloadedStyle(BannerData.Button)
+                })
             )
         },
         true
@@ -6213,7 +6349,7 @@ function OnRowAdded(AudioRow, RowData, AudioData) {
         return true
     }
     // data not captured yet — leave it for a retry (see the scan loop)
-    if (RowData.Button !== null) {
+    if (RowData.Button) {
         RowData.Button.style.color = ErrorButtonColor
     }
     return false
@@ -6314,19 +6450,30 @@ function GetAudioDataFromRowData(RowData) {
             LogDebug('No loaded song stems to loop through.')
             return
         }
-        for (const StemData of LoadedSstemsLists) {
-            for (const Stem of StemData.stems) {
-                if (MatchAudioToRow(Stem, RowData, true)) {
-                    const clonedData = cloneref(StemData)
-                    clonedData.sitePlayableFilePath = Stem.playableFileUrl
-                    clonedData._songName = clonedData.songName
-                    clonedData._albumName = clonedData.albumName
-                    clonedData.songName = `${Stem.name} of ${StemData.songName}`
-                    clonedData.albumName = `${Stem.name} of ${StemData.albumName}`
-                    return clonedData
-                }
-            }
-        }
+        const newest = LoadedSstemsLists.slice().reverse()
+        const entry =
+            newest.find(d => d.modalTitle === RowData.SongTitle) ||
+            (LoadedSstemsLists.length === 1 && !LoadedSstemsLists[0].modalTitle ? LoadedSstemsLists[0] : null)
+        const stem = entry && entry.stems.find(s => MatchAudioToRow(s, RowData, true))
+        if (!stem) return
+        const song = entry.songName ? entry : [
+            SinglePageAsset,
+            ...LoadedMusicLists.flat(),
+            ...LoadedSongsList.flat(),
+            ...ModalSongById.values()
+        ].find(s => s && String(s.songName || '').trim() === RowData.SongTitle &&
+            RowData.Artists.includes(String(s.artistName || '').trim()))
+        if (!song) return
+        const clonedData = cloneref(song)
+        clonedData.sitePlayableFilePath = stem.playableFileUrl
+        clonedData._songName = song.songName
+        clonedData._albumName = song.albumName
+        clonedData.songName = `${stem.name} of ${song.songName}`
+        clonedData.albumName = `${stem.name} of ${song.albumName}`
+        // Each stem is its own file: sharing the song's id would mark them all
+        // (and the song) as downloaded after the first one.
+        clonedData.songId = `${song.songId}-${String(stem.id || stem.name).slice(0, 8)}`
+        return clonedData
     }
 
     LogDebug("Couldn't handle data:", RowData)
@@ -6379,7 +6526,8 @@ function HandleJSONData(Data) {
         Data.data.songs[0] &&
         Data.data.songs[0].stems
     ) {
-        LoadedSstemsLists.push(Data.data.songs[0])
+        const open = StemsModalSong()
+        LoadedSstemsLists.push({ ...Data.data.songs[0], modalTitle: open ? open.title : null })
         return
     }
     if (Datatype === FOOTAGE_PAGETYPE) {
@@ -6414,7 +6562,54 @@ function HandleJSONData(Data) {
     } catch (e) {}
 }
 
+// Artlist ships a list page's first rows as initialFirstPage.songs, deep inside
+// one line of a many-line chunk, where the reader below never looks.
+function LoadFirstPageSongs(chunk) {
+    for (const line of chunk.split('\n')) {
+        if (!line.includes('"initialFirstPage"')) continue
+        try {
+            const stack = [JSON.parse(line.slice(line.indexOf(':') + 1))]
+            while (stack.length) {
+                const node = stack.pop()
+                if (!node || typeof node !== 'object') continue
+                const songs = node.initialFirstPage && node.initialFirstPage.songs
+                if (Array.isArray(songs) && songs.length && songs[0].sitePlayableFilePath) {
+                    const list = songs[0].assetTypeId === 1 ? 'songList' : 'sfxList'
+                    HandleJSONData({ data: { [list]: { songs } } })
+                    continue
+                }
+                stack.push(...Object.values(node))
+            }
+        } catch (e) {
+            RecordError('LoadFirstPageSongs', e)
+        }
+    }
+}
+
+// Next.js can read and drop those chunks before the push hook is in place, but
+// the inline scripts that carried them stay in the page.
+const ReadInlineScripts = new WeakSet()
+function LoadFirstPageFromDom() {
+    for (const script of unsafeWindow.document.scripts) {
+        if (ReadInlineScripts.has(script)) continue
+        const text = script.textContent
+        if (!text) continue
+        ReadInlineScripts.add(script)
+        if (!text.includes('initialFirstPage')) continue
+        try {
+            const push = text.match(/^self\.__next_f\.push\(([\s\S]*)\);?\s*$/)
+            if (push) LoadFirstPageSongs(String(JSON.parse(push[1])[1]))
+        } catch (e) {
+            RecordError('LoadFirstPageFromDom', e)
+        }
+    }
+}
+
 function HandleRSCEntry(DataStr) {
+    if (typeof DataStr === 'string' && DataStr.includes('"initialFirstPage"')) {
+        LoadFirstPageSongs(DataStr)
+    }
+
     // capture any RSC chunk that looks like it carries audio data, so we can
     // see the real structure even if parsing/detection below fails
     if (
@@ -6522,7 +6717,7 @@ function HandleRSCEntry(DataStr) {
         console.warn(found)
         console.error(e)
         alert(
-            `Artlist Downloader: please report this in https://github.com/xNasuni/artlist-downloader\n#HNRSC>${String(e)}`
+            `Artlist Downloader: please report this in https://github.com/Monarchix/Artlist-Downloader/issues\n#HNRSC>${String(e)}`
         )
         throw e
     }
@@ -6692,9 +6887,9 @@ async function Initialize() {
         clearInterval(LastInterval)
         LastInterval = -1
     }
+    clearInterval(BannerInterval)
 
     const Pagetype = GetPagetype()
-    let bannerReapply = null // re-applies the banner button if React re-renders it
     SinglePageAsset = null // reset; only single song/SFX pages repopulate it
     ResetPackState() // fresh per page so navigating between packs can't stall
 
@@ -6719,20 +6914,25 @@ async function Initialize() {
         const AudioData = SinglePageAsset || GetAudioDataFromRowData(RowData)
         if (RowData.Button && AudioData) {
             WriteBanner(RowData, AudioData)
-            // a hard refresh often re-renders the banner button after we style
-            // it (turning it white again) — re-apply on each scan tick.
-            bannerReapply = () => {
-                const sp = GetSongPage()
-                if (!sp) return
-                const fresh = GetBannerData(sp, Pagetype)
-                if (
-                    fresh &&
-                    fresh.Button &&
-                    !fresh.Button.hasAttribute('artlist-dl-processed')
-                ) {
-                    WriteBanner(fresh, AudioData)
+            // A hard refresh often re-renders the banner button after we style it
+            // (turning it white and dead again). This has its own timer: the main
+            // scan below waits for a track list, which a song page only renders
+            // once its "Similar Songs" tab is opened.
+            const bannerPath = unsafeWindow.location.pathname
+            clearInterval(BannerInterval)
+            BannerInterval = setInterval(() => {
+                try {
+                    if (unsafeWindow.location.pathname !== bannerPath) return
+                    const sp = GetSongPage()
+                    if (!sp) return
+                    const fresh = GetBannerData(sp, Pagetype)
+                    if (fresh && fresh.Button && !fresh.Button.hasAttribute('artlist-dl-processed')) {
+                        WriteBanner(fresh, AudioData)
+                    }
+                } catch (e) {
+                    RecordError('bannerReapply', e)
                 }
-            }
+            }, 500)
         }
     }
 
@@ -6760,6 +6960,7 @@ async function Initialize() {
             return true // skip hidden rows
         }
         const RowData = GetAudioRowData(AudioRow, GetPagetype())
+        if (!RowData) return false // nothing recognisable in this row (yet)
         const AudioData = GetAudioDataFromRowData(RowData)
 
         return OnRowAdded(AudioRow, RowData, AudioData)
@@ -6773,14 +6974,7 @@ async function Initialize() {
             RecordError('EnsureDownloadAllButton', e)
         }
 
-        // keep the banner button alive across React re-renders (refresh case)
-        if (bannerReapply) {
-            try {
-                bannerReapply()
-            } catch (e) {
-                RecordError('bannerReapply', e)
-            }
-        }
+        LoadFirstPageFromDom()
 
         // SFX packs + music albums: reconstruct the server-rendered track list
         // from each row's canonical id, looked up via the search API
@@ -6868,8 +7062,8 @@ async function Initialize() {
                     document.contains(Stem)
                 ) {
                     try {
-                        OnAudioRowAdded(Stem)
-                        Stem.setAttribute('artlist-dl-processed', 'true')
+                        // retry on later ticks while the stems data is still loading
+                        if (OnAudioRowAdded(Stem)) Stem.setAttribute('artlist-dl-processed', 'true')
                     } catch (e) {} // will fail on false positives so just hide errors
                 }
             }

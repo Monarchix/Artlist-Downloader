@@ -20,6 +20,8 @@
 | Footage page | Its related SFX download into the same folder as the clip |
 | **Yellow** button with ✓ | Already downloaded. Click opens its folder |
 
+While a file is downloading its button is dimmed and ignores extra clicks.
+
 After each download a **"Saved"** toast appears and, with the [helper](INSTALL.md#3-optional-the-helper),
 the folder opens in Explorer. Turn that off under **Settings → Download folders →
 "Auto-open folder after download"**.
@@ -66,7 +68,7 @@ Setup, every command and the safety model: [CLI.md](../CLI.md).
 | Problem | Fix |
 |---|---|
 | No download buttons | Tampermonkey on? In Chrome: `chrome://extensions` → Tampermonkey → Details → **Allow User Scripts**. Reload the page. |
-| A Save dialog appears every time | Pick the folders under **gear → Download folders**. |
+| A Save dialog appears every time | Pick the folders under **gear → Download folders**. A pasted full path without a picked folder works too, but only with the [helper](INSTALL.md#3-optional-the-helper) running and paired (`python artlist_cli.py pair`). |
 | Folder doesn't open after a download | Paste the folder's full path under its picker, and install the [helper](INSTALL.md#3-optional-the-helper). **gear → Debug → Check helper** should say "Helper running". |
 | `setup_autostart.bat` says the helper didn't answer | Python is probably missing or not on PATH. Reinstall it with **"Add python.exe to PATH"** ticked. To see the real error, double-click `artlist_launcher.vbs`. |
 | A download failed | **gear → History → Failed** and retry, or `python artlist_cli.py retry`. |

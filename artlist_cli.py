@@ -20,6 +20,7 @@ and posts the result back. Nothing here talks to Artlist directly.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -49,6 +50,11 @@ class CliError(Exception):
 
 
 # ---- talking to the helper ---------------------------------------------------
+
+def _system32(name):
+    """Full path, so a same-named file in the current folder is never run."""
+    return os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'System32', name)
+
 
 def read_token():
     try:
@@ -89,7 +95,7 @@ def start_helper():
     """Launch the helper the same way Windows startup does, then wait for it."""
     launcher = os.path.join(HERE, 'artlist_launcher.vbs')
     if os.name == 'nt' and os.path.isfile(launcher):
-        subprocess.Popen(['wscript.exe', launcher], close_fds=True)
+        subprocess.Popen([_system32('wscript.exe'), launcher], close_fds=True)
     else:
         subprocess.Popen([sys.executable, os.path.join(HERE, 'artlist_helper.py')],
                          close_fds=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -122,7 +128,7 @@ def stop_old_helper():
         raise CliError('an old helper is running on port %d: stop it and run this again' % PORT, EXIT_NO_HELPER)
     ps = ("Get-NetTCPConnection -LocalPort %d -State Listen -ErrorAction SilentlyContinue | "
           "ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }" % PORT)
-    subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, timeout=20)
+    subprocess.run([_system32(r'WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile', '-Command', ps], capture_output=True, timeout=20)
     time.sleep(1)
 
 
@@ -387,7 +393,11 @@ def main(argv=None):
     except CliError as e:
         print(json.dumps({'error': str(e)}, indent=2))
         return e.code
-    print(json.dumps(out, indent=2, ensure_ascii=False))
+    # Titles come from the web: escape terminal control and text-direction characters
+    # (still the same JSON once parsed).
+    text = json.dumps(out, indent=2, ensure_ascii=False)
+    print(re.sub('[\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]',
+                 lambda m: '\\u%04x' % ord(m.group()), text))
     return EXIT_OK
 
 

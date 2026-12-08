@@ -71,7 +71,8 @@ which download folders are set).
 | `raw <type> [json]` | Send any command type with JSON arguments |
 
 `--tab ID` targets one browser tab (ids are in `status`); `--timeout S` changes how
-long to wait for the script.
+long to wait for the script. Both go before the command:
+`python artlist_cli.py --tab ID page`.
 
 Ids: music and sfx are `artist.album.song` (for example `614.1460.9203`), footage is
 `f.<clip id>`. `search` prints them and remembers the full results in a cache, so

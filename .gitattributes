@@ -1,0 +1,3 @@
+# cmd and wscript need Windows line endings, also in the downloaded ZIP.
+*.bat text eol=crlf
+*.vbs text eol=crlf

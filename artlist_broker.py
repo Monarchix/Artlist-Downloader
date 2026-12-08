@@ -223,7 +223,8 @@ ALLOWED_EXT = frozenset(
 KINDS = ('music', 'sfx', 'footage')
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = frozenset(
-    ['con', 'prn', 'aux', 'nul'] + ['com%d' % i for i in range(1, 10)] + ['lpt%d' % i for i in range(1, 10)]
+    ['con', 'prn', 'aux', 'nul', 'conin$', 'conout$']
+    + [p + n for p in ('com', 'lpt') for n in '123456789\u00b9\u00b2\u00b3']
 )
 MAX_SEGMENTS = 6
 
@@ -260,7 +261,7 @@ def _check_component(text, what):
         raise SaveError('bad %s: %r' % (what, text))
     if _ILLEGAL.search(text):
         raise SaveError('illegal character in %s: %r' % (what, text))
-    if text.split('.')[0].lower() in _RESERVED:
+    if text.split('.')[0].rstrip().lower() in _RESERVED:
         raise SaveError('reserved name in %s: %r' % (what, text))
     if len(text) > 200:
         raise SaveError('%s too long' % what)

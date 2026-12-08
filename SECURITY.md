@@ -18,8 +18,12 @@
 - **Setup** (`setup_autostart.bat`) needs no admin rights. It writes only to your user
   account: an `artlist://` link (which starts the helper and passes nothing through), a
   startup entry, and a watchdog task. `uninstall_helper.bat` removes all three.
-- Running JavaScript in the page from the command line (`eval`) is **off by default**,
-  and only you can turn it on, in the script's settings.
+- Running JavaScript in the page from the command line (`eval`) is **off by default**.
+  The command line cannot turn it on, and the switch in the script's settings ignores
+  clicks made by scripts. A userscript shares the page with Artlist's own code, so treat
+  this as a safeguard, not a hard wall, and leave it off unless you need it.
+- **Copy debug report** leaves out your folder paths and the private parts of links.
+  Still, read it before you post it.
 
 ## Reporting a problem
 

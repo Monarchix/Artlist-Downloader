@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 import artlist_broker
 
 PORT = int(os.environ.get('ARTLIST_DL_PORT') or 7842)   # env override is for tests
-HELPER_VERSION = 3
+HELPER_VERSION = 4
 
 _tab_count = 0
 _tab_lock  = threading.Lock()
@@ -131,6 +131,11 @@ SPAWN_WAIT_S = 3.0
 
 _user32 = None
 
+# Folder -> the Explorer window this helper opened for it. Window titles only show
+# the last folder name, and genre folders repeat it (Pop\Electronic and
+# Cinematic\Electronic), so a title alone must never decide which window to reuse.
+_opened_windows = {}
+
 
 def _win32():
     """user32 with argtypes declared, or None off Windows.
@@ -229,9 +234,8 @@ def open_folder(folder):
     ShellExecute, which opens the window *behind* the browser, and when a window
     for that folder is already open it does nothing visible at all -- the
     request returns 200, the userscript reports success, and the user sees
-    nothing happen. So: reuse an existing window if there is exactly one (more
-    than one and there is no way to tell which is the right folder, so don't
-    guess), otherwise spawn explorer.exe and pull the new window forward.
+    nothing happen. So: reuse the window we opened for this exact folder if it
+    is still there, otherwise spawn explorer.exe and pull the new window forward.
     """
     folder = os.path.normpath(folder)
 
@@ -242,9 +246,11 @@ def open_folder(folder):
     import ctypes
     leaf = os.path.basename(folder.rstrip('\\/'))
 
+    key = os.path.normcase(folder)
     try:
         existing = _windows_showing(leaf)
-        if len(existing) == 1 and _force_foreground(existing[0]):
+        known = _opened_windows.get(key)
+        if known in existing and _force_foreground(known):
             return
     except Exception:
         existing = []   # never let the reuse path stop the folder from opening
@@ -267,6 +273,7 @@ def open_folder(folder):
         except Exception:
             return
         if fresh:
+            _opened_windows[key] = fresh[-1]
             _force_foreground(fresh[-1])
             return
 
